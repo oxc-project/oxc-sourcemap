@@ -1,6 +1,10 @@
 use std::borrow::Cow;
 
-use crate::{SourceMap, Token, token::TokenChunk};
+use crate::{
+    ScopeDecodeMode, SourceMap, Token,
+    scopes::{Offsets, decode_scope_info, encode_scope_info},
+    token::TokenChunk,
+};
 
 /// The `ConcatSourceMapBuilder` is a helper to concat sourcemaps.
 ///
@@ -29,6 +33,10 @@ pub struct ConcatSourceMapBuilder<'a> {
     pub(crate) token_chunks: Vec<TokenChunk>,
     pub(crate) token_chunk_prev_source: (u32, u32, u32),
     pub(crate) token_chunk_prev_name_id: u32,
+    /// Encoded `scopes`, index-aligned with `sources` once any input map has scope information.
+    pub(crate) scopes: Option<Vec<Option<Cow<'a, str>>>>,
+    /// Encoded `ranges` segments, one per input map with ranges.
+    pub(crate) ranges: Option<Vec<Cow<'a, str>>>,
 }
 
 impl<'a> ConcatSourceMapBuilder<'a> {
@@ -52,6 +60,8 @@ impl<'a> ConcatSourceMapBuilder<'a> {
             token_chunks: Vec::with_capacity(token_chunks_len),
             token_chunk_prev_source: (0, 0, 0),
             token_chunk_prev_name_id: 0,
+            scopes: None,
+            ranges: None,
         }
     }
 
@@ -148,6 +158,18 @@ impl<'a> ConcatSourceMapBuilder<'a> {
         self.pad_source_contents();
         self.names.extend(sourcemap.get_names().map(Cow::Borrowed));
 
+        self.add_scope_info(
+            sourcemap.scopes.as_ref().map(|scopes| {
+                scopes.iter().map(|scope| scope.as_deref().map(Cow::Borrowed)).collect()
+            }),
+            sourcemap
+                .ranges
+                .as_ref()
+                .map(|ranges| ranges.iter().map(|segment| Cow::Borrowed(&**segment)).collect()),
+            sourcemap.names.len(),
+            sourcemap.sources.len(),
+            Offsets { line: line_offset, source: source_offset, name: name_offset },
+        );
         self.add_tokens(&sourcemap.tokens, line_offset, source_offset, name_offset);
     }
 
@@ -164,6 +186,7 @@ impl<'a> ConcatSourceMapBuilder<'a> {
         let name_offset = self.names.len() as u32;
 
         let parts = sourcemap.into_parts();
+        let (names_len, sources_len) = (parts.names.len(), parts.sources.len());
 
         // Move the owned entries in — no string bytes are copied.
         self.sources.extend(parts.sources);
@@ -171,7 +194,75 @@ impl<'a> ConcatSourceMapBuilder<'a> {
         self.pad_source_contents();
         self.names.extend(parts.names);
 
+        self.add_scope_info(
+            parts.scopes,
+            parts.ranges,
+            names_len,
+            sources_len,
+            Offsets { line: line_offset, source: source_offset, name: name_offset },
+        );
         self.add_tokens(&parts.tokens, line_offset, source_offset, name_offset);
+    }
+
+    /// Append one input map's `scopes` and `ranges`, shifted by `offsets` so they refer to the
+    /// combined generated code, `sources` and `names`.
+    ///
+    /// Every map is decoded, shifted and re-encoded into a single `ranges` segment, the first one
+    /// included, so all maps get the same validation and the result does not depend on their
+    /// order. Scope information that does not decode strictly, or cannot be encoded again, could
+    /// not be shifted reliably: a map whose ranges fail keeps only its original scopes, and a map
+    /// whose scopes fail contributes none. Items that decoding does not keep, such as vendor
+    /// extensions, are dropped.
+    fn add_scope_info(
+        &mut self,
+        scopes: Option<Vec<Option<Cow<'a, str>>>>,
+        ranges: Option<Vec<Cow<'a, str>>>,
+        names_len: usize,
+        sources_len: usize,
+        offsets: Offsets,
+    ) {
+        let shift = |ranges: Option<&[Cow<'_, str>]>| {
+            let info = decode_scope_info(
+                scopes.as_deref(),
+                ranges,
+                names_len,
+                sources_len,
+                ScopeDecodeMode::Strict,
+            )
+            .ok()??;
+            encode_scope_info(&info, None, offsets).ok()
+        };
+        // Ranges refer to the scopes, but not the other way around, so the scopes can be kept
+        // without the ranges.
+        let shifted = shift(ranges.as_deref())
+            .or_else(|| if ranges.is_some() { shift(None) } else { None })
+            .map(|encoded| {
+                (
+                    encoded
+                        .scopes
+                        .into_iter()
+                        .map(|scope| scope.map(Cow::Owned))
+                        .collect::<Vec<_>>(),
+                    encoded.ranges.map(Cow::Owned).into_iter().collect::<Vec<_>>(),
+                )
+            });
+
+        let source_offset = offsets.source as usize;
+        match shifted {
+            Some((new_scopes, new_ranges)) => {
+                let scopes = self.scopes.get_or_insert_with(Vec::new);
+                // Sources of earlier maps without scope information get `null`.
+                scopes.resize(source_offset, None);
+                scopes.extend(new_scopes);
+                self.ranges.get_or_insert_with(Vec::new).extend(new_ranges);
+            }
+            None => {
+                // Keep `scopes` aligned with `sources`.
+                if let Some(scopes) = &mut self.scopes {
+                    scopes.resize(source_offset + sources_len, None);
+                }
+            }
+        }
     }
 
     /// Append `tokens` to `self.tokens`, translated by `line_offset` / `source_offset` /
@@ -262,7 +353,7 @@ impl<'a> ConcatSourceMapBuilder<'a> {
     /// Finish, moving the accumulated names/sources/contents straight into a [`SourceMap<'a>`]
     /// (zero copy — the `Cow` vectors are moved, not rebuilt).
     pub fn into_sourcemap(self) -> SourceMap<'a> {
-        SourceMap::new(
+        let mut sourcemap = SourceMap::new(
             None,
             self.names,
             None,
@@ -270,7 +361,11 @@ impl<'a> ConcatSourceMapBuilder<'a> {
             self.source_contents,
             self.tokens.into_boxed_slice(),
             Some(self.token_chunks),
-        )
+        );
+        // Leave out fields without content, such as `scopes` when only `ranges` were given.
+        sourcemap.scopes = self.scopes.filter(|scopes| scopes.iter().any(Option::is_some));
+        sourcemap.ranges = self.ranges.filter(|ranges| !ranges.is_empty());
+        sourcemap
     }
 
     /// Same as [`Self::into_sourcemap`], but detaches to a `'static` [`crate::OwnedSourceMap`].
