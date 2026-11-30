@@ -164,15 +164,15 @@ pub fn encode_to_string(sourcemap: &SourceMap<'_>) -> String {
 
     if let Some(scopes) = &sourcemap.scopes {
         contents.push("],\"scopes\":[");
-        contents.push_list(scopes.iter(), |scope, output| match scope {
-            Some(scope) => escape_into(scope, output),
-            None => output.extend_from_slice(b"null"),
+        contents.push_list(scopes.iter(), |scope, out| match scope {
+            Some(scope) => out.push_long_json_str(scope),
+            None => out.push("null"),
         });
     }
 
     if let Some(ranges) = &sourcemap.ranges {
         contents.push("],\"ranges\":[");
-        contents.push_list(ranges.iter(), escape_into);
+        contents.push_list(ranges.iter(), |range, out| out.push_long_json_str(range));
     }
 
     contents.push("],\"mappings\":\"");
