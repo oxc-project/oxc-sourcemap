@@ -115,6 +115,9 @@ impl Decoder {
             };
             match tag {
                 TAG_ORIGINAL_SCOPE_START => {
+                    if stack.len() >= MAX_NESTING_DEPTH {
+                        return Err(Error::InvalidScopes("scopes are nested too deeply"));
+                    }
                     let flags = fields.unsigned()?;
                     let start = position.accumulate(fields.unsigned()?, fields.unsigned()?)?;
                     let name = if flags & SCOPE_FLAG_HAS_NAME != 0 {
@@ -223,6 +226,9 @@ impl Decoder {
             };
             match tag {
                 TAG_GENERATED_RANGE_START => {
+                    if stack.len() >= MAX_NESTING_DEPTH {
+                        return Err(Error::InvalidScopes("ranges are nested too deeply"));
+                    }
                     let flags = fields.unsigned()?;
                     let line =
                         if flags & RANGE_FLAG_HAS_LINE != 0 { fields.unsigned()? } else { 0 };
@@ -349,11 +355,7 @@ impl Decoder {
                     if bindings.is_empty() {
                         return Err(Error::InvalidScopes("sub-range binding without bindings"));
                     }
-                    if open.sub_range_bindings.iter().any(|(index, _)| *index == variable_index) {
-                        self.report(Error::InvalidScopes(
-                            "duplicate sub-range binding for a variable",
-                        ))?;
-                    }
+                    // Per the spec, several items for one variable concatenate their bindings.
                     open.sub_range_bindings.push((variable_index, bindings));
                 }
                 TAG_GENERATED_RANGE_CALL_SITE => {

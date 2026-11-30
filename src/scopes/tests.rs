@@ -595,6 +595,65 @@ fn position_offset_overflow() {
 }
 
 #[test]
+fn nesting_depth_limit() {
+    let nested = |start: &str, end: &str, depth: usize| {
+        let mut items = vec![start; depth];
+        items.extend(vec![end; depth]);
+        items.join(",")
+    };
+
+    // 512 levels decode, 513 do not.
+    let json = json_map(
+        r#"[]"#,
+        r#"["a.js"]"#,
+        &format!(r#","scopes":["{}"]"#, nested("BAAA", "CAA", 512)),
+    );
+    assert!(decode_strict(&json).is_ok());
+    let json = json_map(
+        r#"[]"#,
+        r#"["a.js"]"#,
+        &format!(r#","scopes":["{}"]"#, nested("BAAA", "CAA", 513)),
+    );
+    assert!(matches!(decode_strict(&json), Err(Error::InvalidScopes(_))));
+    assert_eq!(decode_lax(&json).unwrap().scopes, [None]);
+
+    let json =
+        json_map(r#"[]"#, r#"[]"#, &format!(r#","ranges":["{}"]"#, nested("EAA", "FA", 512)));
+    assert!(decode_strict(&json).is_ok());
+    let json =
+        json_map(r#"[]"#, r#"[]"#, &format!(r#","ranges":["{}"]"#, nested("EAA", "FA", 513)));
+    assert!(matches!(decode_strict(&json), Err(Error::InvalidScopes(_))));
+    assert!(decode_lax(&json).unwrap().ranges.is_empty());
+
+    // Concatenation drops a map nested too deeply instead of overflowing the stack.
+    let mut deep = map_with(&[], &["deep.js"]);
+    deep.scopes = Some(vec![Some(Cow::Owned(nested("BAAA", "CAA", 100_000)))]);
+    let plain = map_with(&[], &["plain.js"]);
+    let concat =
+        ConcatSourceMapBuilder::from_sourcemaps(&[(&plain, 0), (&deep, 1)]).into_sourcemap();
+    assert!(concat.get_encoded_scopes().is_none());
+}
+
+#[test]
+fn duplicate_sub_range_bindings_concatenate() {
+    // Two sub-range binding items for variable 0, at columns 2 and 4.
+    let json = json_map(
+        r#"["a"]"#,
+        r#"["a.js"]"#,
+        r#","scopes":["BAAA,DA,CAK"],"ranges":["ECAAA,GB,HAACA,HAAEB,FK"]"#,
+    );
+    let info = decode_strict(&json).unwrap().unwrap();
+    assert_eq!(
+        info.ranges[0].bindings,
+        [vec![
+            Binding::new(p(0, 0), Some(0)),
+            Binding::new(p(0, 2), None),
+            Binding::new(p(0, 4), Some(0)),
+        ]]
+    );
+}
+
+#[test]
 fn absent_and_empty_fields() {
     let json = json_map(r#"[]"#, r#"["a.js"]"#, "");
     assert_eq!(decode_strict(&json).unwrap(), None);
@@ -870,7 +929,7 @@ fn concat_shifts_scope_info() {
             .into_sourcemap();
     let info = concat.decode_scope_info(ScopeDecodeMode::Strict).unwrap().unwrap();
 
-    // The first map is passed through unchanged.
+    // The first map needs no shift, so it encodes the same.
     assert_eq!(concat.get_encoded_ranges().unwrap().next(), Some(EXAMPLE_RANGES));
     assert_eq!(info.scopes.len(), 3);
     assert_eq!(info.scopes[0], example_info().scopes[0]);
@@ -924,6 +983,26 @@ fn concat_without_scope_info() {
         [None, Some("BAAA,CAK"), None, None]
     );
     assert!(concat.get_encoded_ranges().is_none());
+
+    // The first map is checked like the others: its truncated ranges are dropped, rather than
+    // making consumers discard the ranges of every map. Vendor extension items are not kept.
+    let mut truncated = map_with(&[], &["f.js"]);
+    truncated.scopes = Some(vec![Some(Cow::Borrowed("VAA,BAAA,CAK"))]);
+    truncated.ranges = Some(vec![Cow::Borrowed("E")]);
+    let mut valid = map_with(&[], &["g.js"]);
+    valid.scopes = Some(vec![Some(Cow::Borrowed("VAA,BAAA,CAK"))]);
+    valid.ranges = Some(vec![Cow::Borrowed("ECAAA,FK")]);
+    let concat =
+        ConcatSourceMapBuilder::from_sourcemaps(&[(&truncated, 0), (&valid, 1)]).into_sourcemap();
+    assert_eq!(concat.get_encoded_scopes().unwrap().collect::<Vec<_>>(), [None, Some("BAAA,CAK")]);
+    assert_eq!(concat.get_encoded_ranges().unwrap().collect::<Vec<_>>(), ["EDBACA,FK"]);
+
+    // A map with only ranges does not gain a `scopes` field.
+    let mut ranges_only = map_with(&[], &["h.js"]);
+    ranges_only.ranges = Some(vec![Cow::Borrowed("EAA,FA")]);
+    let concat = ConcatSourceMapBuilder::from_sourcemaps(&[(&ranges_only, 0)]).into_sourcemap();
+    assert!(concat.get_encoded_scopes().is_none());
+    assert_eq!(concat.get_encoded_ranges().unwrap().collect::<Vec<_>>(), ["EAA,FA"]);
 }
 
 fn shift_scopes(scopes: &mut [OriginalScope], name_offset: u32) {

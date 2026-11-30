@@ -37,6 +37,13 @@ const TAG_GENERATED_RANGE_CALL_SITE: u64 = 0x8;
 /// `J`: call site relative to the definition of an enclosing generated range.
 const TAG_GENERATED_RANGE_RELATIVE_CALL_SITE: u64 = 0x9;
 
+/// The deepest nesting of original scopes, and of generated ranges, that decoding accepts.
+///
+/// Scope trees are encoded, cloned, compared and dropped recursively, one call per level. At this
+/// limit, each of these fits in half of the 2 MiB default stack of a spawned thread, also in a
+/// debug build, so a crafted map cannot overflow the stack.
+const MAX_NESTING_DEPTH: usize = 512;
+
 const SCOPE_FLAG_HAS_NAME: u64 = 0x1;
 const SCOPE_FLAG_HAS_KIND: u64 = 0x2;
 const SCOPE_FLAG_IS_STACK_FRAME: u64 = 0x4;
@@ -210,9 +217,15 @@ pub enum ScopeDecodeMode {
     /// become `None`, and misplaced items are ignored. Variable indices are kept as-is even when
     /// they are out of bounds, so bindings still line up with variables. A string that does not
     /// parse discards its contents: the source's entry becomes `None`, or all ranges are dropped.
+    /// Scopes or ranges nested more than 512 levels deep count as not parsing.
     #[default]
     Lax,
-    /// Fail with an [`Error`](crate::Error) on any malformed or inconsistent item.
+    /// Fail with an [`Error`](crate::Error) on malformed strings and inconsistent items, where
+    /// `Lax` would drop them or keep them as-is.
+    ///
+    /// Like other decoders, this does not check every rule that
+    /// [`SourceMap::set_scope_info`](crate::SourceMap::set_scope_info) enforces, such as those
+    /// for call sites, so its result can still be rejected when encoded again.
     Strict,
 }
 

@@ -207,9 +207,11 @@ impl<'a> ConcatSourceMapBuilder<'a> {
     /// Append one input map's `scopes` and `ranges`, shifted by `offsets` so they refer to the
     /// combined generated code, `sources` and `names`.
     ///
-    /// The first contributing map needs no shift and is passed through as-is. Later maps are
-    /// decoded and re-encoded into a single `ranges` segment; a map whose scope information does
-    /// not decode strictly contributes none, since it could not be shifted reliably.
+    /// Every map is decoded, shifted and re-encoded into a single `ranges` segment, the first one
+    /// included, so all maps get the same validation and the result does not depend on their
+    /// order. A map whose scope information does not decode strictly, or cannot be encoded again,
+    /// contributes none, since it could not be shifted reliably. Items that decoding does not keep,
+    /// such as vendor extensions, are dropped.
     fn add_scope_info(
         &mut self,
         scopes: Option<Vec<Option<Cow<'a, str>>>>,
@@ -218,31 +220,22 @@ impl<'a> ConcatSourceMapBuilder<'a> {
         sources_len: usize,
         offsets: Offsets,
     ) {
-        let unshifted = offsets.line == 0 && offsets.source == 0 && offsets.name == 0;
-        let shifted = if scopes.is_none() && ranges.is_none() {
-            None
-        } else if unshifted {
-            let mut scopes = scopes.unwrap_or_default();
-            scopes.resize(sources_len, None);
-            Some((scopes, ranges.unwrap_or_default()))
-        } else {
-            decode_scope_info(
-                scopes.as_deref(),
-                ranges.as_deref(),
-                names_len,
-                sources_len,
-                ScopeDecodeMode::Strict,
+        let shifted = decode_scope_info(
+            scopes.as_deref(),
+            ranges.as_deref(),
+            names_len,
+            sources_len,
+            ScopeDecodeMode::Strict,
+        )
+        .ok()
+        .flatten()
+        .and_then(|info| encode_scope_info(&info, None, offsets).ok())
+        .map(|encoded| {
+            (
+                encoded.scopes.into_iter().map(|scope| scope.map(Cow::Owned)).collect::<Vec<_>>(),
+                encoded.ranges.map(Cow::Owned).into_iter().collect::<Vec<_>>(),
             )
-            .ok()
-            .flatten()
-            .and_then(|info| encode_scope_info(&info, None, offsets).ok())
-            .map(|encoded| {
-                (
-                    encoded.scopes.into_iter().map(|scope| scope.map(Cow::Owned)).collect(),
-                    encoded.ranges.map(Cow::Owned).into_iter().collect(),
-                )
-            })
-        };
+        });
 
         let source_offset = offsets.source as usize;
         match shifted {
@@ -359,7 +352,8 @@ impl<'a> ConcatSourceMapBuilder<'a> {
             self.tokens.into_boxed_slice(),
             Some(self.token_chunks),
         );
-        sourcemap.scopes = self.scopes;
+        // Leave out fields without content, such as `scopes` when only `ranges` were given.
+        sourcemap.scopes = self.scopes.filter(|scopes| scopes.iter().any(Option::is_some));
         sourcemap.ranges = self.ranges.filter(|ranges| !ranges.is_empty());
         sourcemap
     }
