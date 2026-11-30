@@ -222,6 +222,37 @@ fn unmapped_token_names_are_dropped() {
     assert_eq!(reparsed.mappings(), packed.mappings());
 }
 
+/// Both builders take the name baseline of the next map from the last mapped token with a name.
+#[test]
+fn concat_ignores_unmapped_token_names() {
+    let first = SourceMap::new(
+        None,
+        vec!["a".into(), "b".into()],
+        None,
+        vec![Some("first.js".into())],
+        vec![],
+        vec![Token::new(0, 0, 0, 0, Some(0), Some(0)), Token::new(0, 1, 0, 0, None, Some(1))]
+            .into_boxed_slice(),
+        None,
+    );
+    let second = SourceMap::new(
+        None,
+        vec!["c".into()],
+        None,
+        vec![Some("second.js".into())],
+        vec![],
+        vec![Token::new(0, 0, 0, 0, Some(0), Some(0))].into_boxed_slice(),
+        None,
+    );
+    let expected =
+        ConcatSourceMapBuilder::from_sourcemaps(&[(&first, 0), (&second, 1)]).into_sourcemap();
+    let packed = [first.clone().into_packed(), second.clone().into_packed()];
+    let joined = PackedConcatSourceMapBuilder::from_sourcemaps(&[(&packed[0], 0), (&packed[1], 1)])
+        .into_sourcemap();
+    assert_eq!(joined.to_json().mappings, "AAAAA,C;ACAAE");
+    assert_eq!(joined.to_json_string(), expected.to_json_string());
+}
+
 /// Moving every token down, as a bundler does after removing a prefix from the generated code.
 #[test]
 fn mappings_can_be_replaced() {
