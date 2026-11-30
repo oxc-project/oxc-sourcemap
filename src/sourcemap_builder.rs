@@ -113,6 +113,10 @@ impl<'a> SourceMapBuilder<'a> {
         if let Some(c) = self.token_chunks.as_mut() {
             c.shrink_to_fit()
         }
+        // Keep one `scopes` entry per source, also for sources added after `set_scope_info`.
+        if let Some(scopes) = self.scopes.as_mut() {
+            scopes.resize(self.sources.len(), None);
+        }
         let mut sourcemap = SourceMap::new(
             self.file.map(Cow::Borrowed),
             self.names.into_iter().map(Cow::Borrowed).collect(),

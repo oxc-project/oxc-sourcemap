@@ -163,6 +163,7 @@ impl OwnedSourceMap {
         self.inner.get_sources()
     }
 
+    /// See [`SourceMap::set_sources`](crate::SourceMap::set_sources).
     pub fn set_sources<S: AsRef<str>, I: IntoIterator<Item = Option<S>>>(&mut self, sources: I) {
         self.inner.set_sources(sources);
     }

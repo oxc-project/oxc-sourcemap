@@ -689,10 +689,11 @@ fn json_fields_are_lenient() {
         (r#","ranges":"EAA,FA""#, None, Some(vec!["EAA,FA"])),
         // Escaped strings are unescaped.
         (
-            r#","scopes":["BAAA,CAA"],"ranges":["EAA,FA"]"#,
+            r#","scopes":["BAAA\u002cCAA"],"ranges":["E\u0041A,FA"]"#,
             Some(vec![Some("BAAA,CAA")]),
             Some(vec!["EAA,FA"]),
         ),
+        (r#","ranges":"E\u0041A,FA""#, None, Some(vec!["EAA,FA"])),
     ] {
         let json = json_map(r#"[]"#, r#"["a.js"]"#, fields);
         let sm = SourceMap::from_json_string(&json).unwrap();
@@ -900,9 +901,33 @@ fn builder_set_scope_info() {
     builder.add_source_and_content("file.js", "");
     builder.set_scope_info(&example_info()).unwrap();
 
+    // A source added afterwards gets a `null` entry, keeping one entry per source.
+    builder.add_source_and_content("later.js", "");
+
     let sm = builder.into_sourcemap();
-    assert_eq!(sm.get_encoded_scopes().unwrap().collect::<Vec<_>>(), [Some(EXAMPLE_SCOPES)]);
+    assert_eq!(sm.get_encoded_scopes().unwrap().collect::<Vec<_>>(), [Some(EXAMPLE_SCOPES), None]);
     assert_eq!(sm.get_encoded_ranges().unwrap().collect::<Vec<_>>(), [EXAMPLE_RANGES]);
+    assert!(sm.decode_scope_info(ScopeDecodeMode::Strict).is_ok());
+}
+
+#[test]
+fn set_sources_keeps_scope_info_only_for_the_same_count() {
+    let mut sm = map_with(EXAMPLE_NAMES, &["file.js"]);
+    sm.set_scope_info(&example_info()).unwrap();
+
+    // Renaming sources keeps the scope information.
+    sm.set_sources([Some("renamed.js")]);
+    assert_eq!(sm.decode_scope_info(ScopeDecodeMode::Strict).unwrap(), Some(example_info()));
+
+    // A different number of sources removes it, since it refers to sources by index.
+    sm.set_sources([Some("a.js"), Some("b.js")]);
+    assert!(sm.get_encoded_scopes().is_none());
+    assert!(sm.get_encoded_ranges().is_none());
+
+    let mut owned = map_with(EXAMPLE_NAMES, &["file.js"]).into_owned_sourcemap();
+    owned.set_scope_info(&example_info()).unwrap();
+    owned.set_sources::<&str, _>([]);
+    assert_eq!(owned.decode_scope_info(ScopeDecodeMode::Lax).unwrap(), None);
 }
 
 #[test]
@@ -985,7 +1010,8 @@ fn concat_without_scope_info() {
     assert!(concat.get_encoded_ranges().is_none());
 
     // The first map is checked like the others: its truncated ranges are dropped, rather than
-    // making consumers discard the ranges of every map. Vendor extension items are not kept.
+    // making consumers discard the ranges of every map, and its scopes are kept. Vendor extension
+    // items are not kept.
     let mut truncated = map_with(&[], &["f.js"]);
     truncated.scopes = Some(vec![Some(Cow::Borrowed("VAA,BAAA,CAK"))]);
     truncated.ranges = Some(vec![Cow::Borrowed("E")]);
@@ -994,7 +1020,10 @@ fn concat_without_scope_info() {
     valid.ranges = Some(vec![Cow::Borrowed("ECAAA,FK")]);
     let concat =
         ConcatSourceMapBuilder::from_sourcemaps(&[(&truncated, 0), (&valid, 1)]).into_sourcemap();
-    assert_eq!(concat.get_encoded_scopes().unwrap().collect::<Vec<_>>(), [None, Some("BAAA,CAK")]);
+    assert_eq!(
+        concat.get_encoded_scopes().unwrap().collect::<Vec<_>>(),
+        [Some("BAAA,CAK"), Some("BAAA,CAK")]
+    );
     assert_eq!(concat.get_encoded_ranges().unwrap().collect::<Vec<_>>(), ["EDBACA,FK"]);
 
     // A map with only ranges does not gain a `scopes` field.
@@ -1003,6 +1032,17 @@ fn concat_without_scope_info() {
     let concat = ConcatSourceMapBuilder::from_sourcemaps(&[(&ranges_only, 0)]).into_sourcemap();
     assert!(concat.get_encoded_scopes().is_none());
     assert_eq!(concat.get_encoded_ranges().unwrap().collect::<Vec<_>>(), ["EAA,FA"]);
+
+    // Ranges that decode but cannot be encoded again, here a call site on a range without a
+    // definition, are dropped, while the map's original scopes are kept.
+    let mut unencodable = map_with(&[], &["i.js"]);
+    unencodable.scopes = Some(vec![Some(Cow::Borrowed("BAAA,CAK"))]);
+    unencodable.ranges = Some(vec![Cow::Borrowed("EAA,IAAA,FK")]);
+    assert!(unencodable.decode_scope_info(ScopeDecodeMode::Strict).is_ok());
+    let concat =
+        ConcatSourceMapBuilder::from_sourcemaps(&[(&a, 0), (&unencodable, 1)]).into_sourcemap();
+    assert_eq!(concat.get_encoded_scopes().unwrap().collect::<Vec<_>>(), [None, Some("BAAA,CAK")]);
+    assert!(concat.get_encoded_ranges().is_none());
 }
 
 fn shift_scopes(scopes: &mut [OriginalScope], name_offset: u32) {

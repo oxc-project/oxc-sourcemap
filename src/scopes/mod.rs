@@ -40,8 +40,8 @@ const TAG_GENERATED_RANGE_RELATIVE_CALL_SITE: u64 = 0x9;
 /// The deepest nesting of original scopes, and of generated ranges, that decoding accepts.
 ///
 /// Scope trees are encoded, cloned, compared and dropped recursively, one call per level. At this
-/// limit, each of these fits in half of the 2 MiB default stack of a spawned thread, also in a
-/// debug build, so a crafted map cannot overflow the stack.
+/// limit, each of these fits in the 2 MiB default stack of a spawned thread, also in a debug build
+/// (encoding needs the most there, about 1.25 MiB), so a crafted map cannot overflow the stack.
 const MAX_NESTING_DEPTH: usize = 512;
 
 const SCOPE_FLAG_HAS_NAME: u64 = 0x1;
@@ -211,13 +211,17 @@ impl ScopeInfo {
 /// scope information.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ScopeDecodeMode {
-    /// Decode like a spec-compliant consumer, which never fails.
+    /// Decode leniently, never failing, like the lax mode of Chrome DevTools' scopes codec.
     ///
     /// Items that cannot be used are dropped: references to missing names, sources or scopes
     /// become `None`, and misplaced items are ignored. Variable indices are kept as-is even when
     /// they are out of bounds, so bindings still line up with variables. A string that does not
     /// parse discards its contents: the source's entry becomes `None`, or all ranges are dropped.
     /// Scopes or ranges nested more than 512 levels deep count as not parsing.
+    ///
+    /// This is more lenient than the spec's grammar in places: an empty item is skipped and the
+    /// variables of repeated variables items are appended, where the spec would discard the whole
+    /// string.
     #[default]
     Lax,
     /// Fail with an [`Error`](crate::Error) on malformed strings and inconsistent items, where

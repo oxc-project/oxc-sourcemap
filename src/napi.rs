@@ -40,42 +40,85 @@ pub struct SourceMap {
     pub ranges: Option<Vec<String>>,
 }
 
-/// Written by hand so that `scopes` and `ranges` of an unexpected shape are ignored, as
-/// [`crate::SourceMap::from_json_string`] does, instead of failing the whole source map. For
-/// example, webpack emits `scopes` as a single string, following an earlier draft. The other
-/// fields are read as the derived implementation would.
+// `SourceMap` and `crate::JSONSourceMap` read JS objects by hand so that `scopes` and `ranges` of
+// an unexpected shape are ignored, as `crate::SourceMap::from_json_string` does, instead of
+// failing the whole source map. For example, webpack emits `scopes` as a single string, following
+// an earlier draft. The other fields are read as the derived implementation would.
+
 impl FromNapiValue for SourceMap {
     unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> napi::Result<Self> {
         // SAFETY: the caller guarantees that `env` and `value` are valid.
-        let object = unsafe { Object::from_napi_value(env, value) }?;
+        let object =
+            Fields { object: unsafe { Object::from_napi_value(env, value) }?, name: "SourceMap" };
         Ok(Self {
-            file: field(&object, "file")?,
-            mappings: required_field(&object, "mappings")?,
-            names: required_field(&object, "names")?,
-            source_root: field(&object, "sourceRoot")?,
-            sources: required_field(&object, "sources")?,
-            sources_content: field(&object, "sourcesContent")?,
-            version: required_field(&object, "version")?,
-            ignore_list: field(&object, "ignoreList")?,
-            scopes: field(&object, "scopes")?.map(lenient_scopes).transpose()?.flatten(),
-            ranges: field(&object, "ranges")?.map(lenient_ranges).transpose()?.flatten(),
+            file: object.optional("file")?,
+            mappings: object.required("mappings")?,
+            names: object.required("names")?,
+            source_root: object.optional("sourceRoot")?,
+            sources: object.required("sources")?,
+            sources_content: object.optional("sourcesContent")?,
+            version: object.required("version")?,
+            ignore_list: object.optional("ignoreList")?,
+            scopes: object.scopes()?,
+            ranges: object.ranges()?,
         })
     }
 }
 
 impl ValidateNapiValue for SourceMap {}
 
-/// Read an optional field: `undefined` is `None`, any other value must convert to `T`.
-fn field<T: FromNapiValue>(object: &Object<'_>, name: &str) -> napi::Result<Option<T>> {
-    object.get(name).map_err(|mut error| {
-        error.reason = format!("{} on SourceMap.{name}", error.reason);
-        error
-    })
+impl FromNapiValue for crate::JSONSourceMap {
+    unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> napi::Result<Self> {
+        // SAFETY: the caller guarantees that `env` and `value` are valid.
+        let object = Fields {
+            object: unsafe { Object::from_napi_value(env, value) }?,
+            name: "JSONSourceMap",
+        };
+        Ok(Self {
+            version: object.required("version")?,
+            file: object.optional("file")?,
+            mappings: object.required("mappings")?,
+            source_root: object.optional("sourceRoot")?,
+            sources: object.required("sources")?,
+            sources_content: object.optional("sourcesContent")?,
+            names: object.required("names")?,
+            debug_id: object.optional("debugId")?,
+            ignore_list: object.optional("ignoreList")?,
+            scopes: object.scopes()?,
+            ranges: object.ranges()?,
+        })
+    }
 }
 
-fn required_field<T: FromNapiValue>(object: &Object<'_>, name: &str) -> napi::Result<T> {
-    field(object, name)?
-        .ok_or_else(|| napi::Error::new(Status::InvalidArg, format!("Missing field `{name}`")))
+impl ValidateNapiValue for crate::JSONSourceMap {}
+
+/// The fields of a JS object, read as the `name` struct.
+struct Fields<'env> {
+    object: Object<'env>,
+    name: &'static str,
+}
+
+impl Fields<'_> {
+    /// Read an optional field: `undefined` is `None`, any other value must convert to `T`.
+    fn optional<T: FromNapiValue>(&self, field: &str) -> napi::Result<Option<T>> {
+        self.object.get(field).map_err(|mut error| {
+            error.reason = format!("{} on {}.{field}", error.reason, self.name);
+            error
+        })
+    }
+
+    fn required<T: FromNapiValue>(&self, field: &str) -> napi::Result<T> {
+        self.optional(field)?
+            .ok_or_else(|| napi::Error::new(Status::InvalidArg, format!("Missing field `{field}`")))
+    }
+
+    fn scopes(&self) -> napi::Result<Option<Vec<Option<String>>>> {
+        Ok(self.optional("scopes")?.map(lenient_scopes).transpose()?.flatten())
+    }
+
+    fn ranges(&self) -> napi::Result<Option<Vec<String>>> {
+        Ok(self.optional("ranges")?.map(lenient_ranges).transpose()?.flatten())
+    }
 }
 
 /// A list of strings or nulls, where an entry of any other type is `None`. A value of any other

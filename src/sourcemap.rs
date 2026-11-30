@@ -269,11 +269,18 @@ impl<'a> SourceMap<'a> {
     }
 
     /// Adjust `sources`. Use `None` for unknown source names.
+    ///
+    /// Scope information refers to sources by index, so it is removed when the number of sources
+    /// changes.
     pub fn set_sources<S: AsRef<str>, I: IntoIterator<Item = Option<S>>>(&mut self, sources: I) {
+        let sources_len = self.sources.len();
         self.sources = sources
             .into_iter()
             .map(|source| source.map(|s| Cow::Owned(s.as_ref().to_owned())))
             .collect();
+        if self.sources.len() != sources_len {
+            self.clear_scope_info();
+        }
     }
 
     /// Iterate over source names, preserving `None` entries for unknown names.

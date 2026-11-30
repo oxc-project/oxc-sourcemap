@@ -209,9 +209,10 @@ impl<'a> ConcatSourceMapBuilder<'a> {
     ///
     /// Every map is decoded, shifted and re-encoded into a single `ranges` segment, the first one
     /// included, so all maps get the same validation and the result does not depend on their
-    /// order. A map whose scope information does not decode strictly, or cannot be encoded again,
-    /// contributes none, since it could not be shifted reliably. Items that decoding does not keep,
-    /// such as vendor extensions, are dropped.
+    /// order. Scope information that does not decode strictly, or cannot be encoded again, could
+    /// not be shifted reliably: a map whose ranges fail keeps only its original scopes, and a map
+    /// whose scopes fail contributes none. Items that decoding does not keep, such as vendor
+    /// extensions, are dropped.
     fn add_scope_info(
         &mut self,
         scopes: Option<Vec<Option<Cow<'a, str>>>>,
@@ -220,22 +221,31 @@ impl<'a> ConcatSourceMapBuilder<'a> {
         sources_len: usize,
         offsets: Offsets,
     ) {
-        let shifted = decode_scope_info(
-            scopes.as_deref(),
-            ranges.as_deref(),
-            names_len,
-            sources_len,
-            ScopeDecodeMode::Strict,
-        )
-        .ok()
-        .flatten()
-        .and_then(|info| encode_scope_info(&info, None, offsets).ok())
-        .map(|encoded| {
-            (
-                encoded.scopes.into_iter().map(|scope| scope.map(Cow::Owned)).collect::<Vec<_>>(),
-                encoded.ranges.map(Cow::Owned).into_iter().collect::<Vec<_>>(),
+        let shift = |ranges: Option<&[Cow<'_, str>]>| {
+            let info = decode_scope_info(
+                scopes.as_deref(),
+                ranges,
+                names_len,
+                sources_len,
+                ScopeDecodeMode::Strict,
             )
-        });
+            .ok()??;
+            encode_scope_info(&info, None, offsets).ok()
+        };
+        // Ranges refer to the scopes, but not the other way around, so the scopes can be kept
+        // without the ranges.
+        let shifted = shift(ranges.as_deref())
+            .or_else(|| if ranges.is_some() { shift(None) } else { None })
+            .map(|encoded| {
+                (
+                    encoded
+                        .scopes
+                        .into_iter()
+                        .map(|scope| scope.map(Cow::Owned))
+                        .collect::<Vec<_>>(),
+                    encoded.ranges.map(Cow::Owned).into_iter().collect::<Vec<_>>(),
+                )
+            });
 
         let source_offset = offsets.source as usize;
         match shifted {

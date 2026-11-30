@@ -10,7 +10,8 @@ use crate::token::INVALID_ID;
 use crate::{SourceMap, Token};
 
 /// See <https://tc39.es/ecma426/#sec-source-map-format>.
-#[cfg_attr(feature = "napi", napi(object, js_name = "JSONSourceMap"))]
+// `FromNapiValue` is written by hand in `crate::napi`, to read `scopes` and `ranges` leniently.
+#[cfg_attr(feature = "napi", napi(object, js_name = "JSONSourceMap", object_from_js = false))]
 pub struct JSONSourceMap {
     /// The version field, must be 3.
     pub version: u32,
