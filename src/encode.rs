@@ -31,8 +31,8 @@ pub fn encode(sourcemap: &SourceMap<'_>) -> JSONSourceMap {
 }
 
 pub fn encode_to_string(sourcemap: &SourceMap<'_>) -> String {
-    // Reserve for worst-case string escaping and an estimate of the mappings.
-    // Large VLQ deltas can exceed the estimate; serialization reserves more as needed.
+    // Reserve for the escaped strings (see `estimate_escaped_strings_len`) and an
+    // estimate of the mappings. Both can be exceeded; serialization reserves more as needed.
     let mut estimated_capacity = 0usize;
 
     // {"version":3,
@@ -81,7 +81,7 @@ pub fn encode_to_string(sourcemap: &SourceMap<'_>) -> String {
     if has_source_contents {
         estimated_capacity += 20; // ],"sourcesContent":[
     }
-    estimated_capacity += 6 * total_string_bytes; // worst-case escaping (* 6), \0 -> \\u0000
+    estimated_capacity += estimate_escaped_strings_len(total_string_bytes);
     estimated_capacity += 2 * (names_count + sources_count + sc_count); // quotes around each item
 
     // Commas between array items
@@ -129,52 +129,50 @@ pub fn encode_to_string(sourcemap: &SourceMap<'_>) -> String {
     contents.push("{\"version\":3,");
     if let Some(file) = sourcemap.get_file() {
         contents.push("\"file\":");
-        escape_into(file, contents.as_mut_vec());
+        contents.push_json_str(file);
         contents.push(",");
     }
 
     if let Some(source_root) = sourcemap.get_source_root() {
         contents.push("\"sourceRoot\":");
-        escape_into(source_root, contents.as_mut_vec());
+        contents.push_json_str(source_root);
         contents.push(",");
     }
 
     contents.push("\"names\":[");
-    contents.push_list(sourcemap.names.iter(), |s, out| escape_into(&**s, out));
+    contents.push_list(sourcemap.names.iter(), |s, out| out.push_json_str(s));
 
     contents.push("],\"sources\":[");
-    contents.push_list(sourcemap.sources.iter(), |source, output| match source {
-        Some(source) => escape_into(source, output),
-        None => output.extend_from_slice(b"null"),
+    contents.push_list(sourcemap.sources.iter(), |source, out| match source {
+        Some(source) => out.push_json_str(source),
+        None => out.push("null"),
     });
 
     if has_source_contents {
         let source_contents = &sourcemap.source_contents;
         contents.push("],\"sourcesContent\":[");
-        contents.push_list(source_contents.iter(), |v, output| match v {
-            Some(s) => escape_into(&**s, output),
-            None => output.extend_from_slice(b"null"),
+        contents.push_list(source_contents.iter(), |v, out| match v {
+            Some(s) => out.push_long_json_str(s),
+            None => out.push("null"),
         });
     }
 
     if let Some(ignore_list) = &sourcemap.ignore_list {
         contents.push("],\"ignoreList\":[");
-        contents.push_list(ignore_list.iter(), |s, output| {
-            output.extend_from_slice(s.to_string().as_bytes());
-        });
+        contents.push_list(ignore_list.iter(), |s, out| out.push(&s.to_string()));
     }
 
     if let Some(scopes) = &sourcemap.scopes {
         contents.push("],\"scopes\":[");
-        contents.push_list(scopes.iter(), |scope, output| match scope {
-            Some(scope) => escape_into(scope, output),
-            None => output.extend_from_slice(b"null"),
+        contents.push_list(scopes.iter(), |scope, out| match scope {
+            Some(scope) => out.push_long_json_str(scope),
+            None => out.push("null"),
         });
     }
 
     if let Some(ranges) = &sourcemap.ranges {
         contents.push("],\"ranges\":[");
-        contents.push_list(ranges.iter(), escape_into);
+        contents.push_list(ranges.iter(), |range, out| out.push_long_json_str(range));
     }
 
     contents.push("],\"mappings\":\"");
@@ -183,12 +181,39 @@ pub fn encode_to_string(sourcemap: &SourceMap<'_>) -> String {
 
     if let Some(debug_id) = sourcemap.get_debug_id() {
         contents.push(",\"debugId\":");
-        escape_into(debug_id, contents.as_mut_vec());
+        contents.push_json_str(debug_id);
     }
 
     contents.push("}");
 
     contents.consume()
+}
+
+/// Strings longer than this are escaped in chunks of at most this many bytes
+/// (see `PreAllocatedString::push_long_json_str`).
+const ESCAPE_CHUNK_LEN: usize = 16 * 1024;
+
+/// Spare capacity `escape_into` reserves past the end of its destination to escape `len`
+/// bytes, whatever the length of the escaped output: its SIMD kernels make full-register
+/// speculative stores and may expand each byte to six (`\u00XX`).
+const fn escape_into_spare_len(len: usize) -> usize {
+    len * 6 + 32 + 3
+}
+
+/// Capacity to reserve for the escaped `names`, `sources` and `sourcesContent` strings,
+/// excluding their quotes and separators.
+fn estimate_escaped_strings_len(total_string_bytes: usize) -> usize {
+    // Every byte escaped to `\u00XX`. Always enough, and the smaller estimate for small maps.
+    let worst_case = total_string_bytes * 6;
+    // Escapes (mostly `\n` and `\"`) add a few percent to source text, about 5% in the perf
+    // fixtures; allow an eighth. On top of that, the spare capacity `escape_into` needs past
+    // the end for a single call, which chunking caps at `ESCAPE_CHUNK_LEN` bytes of input.
+    // That cap is used rather than the longest string's length: tracking the longest string
+    // costs more on small maps than the at most ~96 KiB of extra capacity it would save. If
+    // escapes run denser than this, the buffer grows like any `String`.
+    let typical =
+        total_string_bytes + total_string_bytes / 8 + escape_into_spare_len(ESCAPE_CHUNK_LEN);
+    worst_case.min(typical)
 }
 
 fn estimate_mappings_length(sourcemap: &SourceMap<'_>) -> usize {
@@ -504,19 +529,61 @@ impl PreAllocatedString {
         self.0.push_str(s);
     }
 
+    /// Append `value` as a JSON string literal, quotes included.
+    ///
+    /// `escape_into` reserves six times its input past the end of the buffer, so use this
+    /// only for strings that are short in practice, and `push_long_json_str` otherwise.
     #[inline]
-    fn push_list<S, I>(&mut self, mut iter: I, encode: impl Fn(S, &mut Vec<u8>))
+    fn push_json_str(&mut self, value: &str) {
+        escape_into(value, self.as_mut_vec());
+    }
+
+    /// Like `push_json_str`, but escapes strings longer than `ESCAPE_CHUNK_LEN` in chunks,
+    /// so the buffer never grows by six times the whole string.
+    #[inline]
+    fn push_long_json_str(&mut self, value: &str) {
+        if value.len() <= ESCAPE_CHUNK_LEN {
+            self.push_json_str(value);
+        } else {
+            self.push_json_str_chunked(value);
+        }
+    }
+
+    #[inline(never)]
+    fn push_json_str_chunked(&mut self, value: &str) {
+        let out = self.as_mut_vec();
+        out.push(b'"');
+        let mut rest = value;
+        while !rest.is_empty() {
+            // JSON escaping maps each char independently, so escaping at char boundaries
+            // gives the same bytes as escaping the whole string. Chunks are never empty.
+            let (chunk, tail) = rest.split_at(rest.floor_char_boundary(ESCAPE_CHUNK_LEN));
+            let start = out.len();
+            // `&&str` gives this call its own instance of `escape_into`; sharing the `&str`
+            // one stops LLVM from inlining it into `push_json_str` (~2% on serialize).
+            #[expect(clippy::needless_borrows_for_generic_args)]
+            escape_into(&chunk, out);
+            // Drop the quotes `escape_into` puts around each chunk.
+            out.pop();
+            out.remove(start);
+            rest = tail;
+        }
+        out.push(b'"');
+    }
+
+    #[inline]
+    fn push_list<S, I>(&mut self, mut iter: I, encode: impl Fn(S, &mut Self))
     where
         I: Iterator<Item = S>,
     {
         let Some(first) = iter.next() else {
             return;
         };
-        encode(first, self.as_mut_vec());
+        encode(first, self);
 
         for other in iter {
             self.0.push(',');
-            encode(other, self.as_mut_vec());
+            encode(other, self);
         }
     }
 
@@ -533,6 +600,8 @@ impl PreAllocatedString {
 
 #[cfg(test)]
 mod tests {
+    use json_escape_simd::escape;
+
     use super::*;
 
     #[test]
@@ -887,5 +956,102 @@ mod tests {
         let reparsed = SourceMap::from_json_string(&encoded).unwrap();
         assert!(sm.get_tokens().eq(reparsed.get_tokens()));
         assert!(reparsed.get_tokens().all(|token| token.get_source_id().is_none()));
+    }
+
+    fn source_content_map(content: &str) -> SourceMap<'_> {
+        SourceMap::new(
+            None,
+            vec![],
+            None,
+            vec![Some("a.js".into())],
+            vec![Some(content.into())],
+            vec![].into_boxed_slice(),
+            None,
+        )
+    }
+
+    /// Long strings are escaped in chunks; the result must be byte-identical to
+    /// escaping the whole string at once.
+    fn assert_escapes_like_unchunked(content: &str) {
+        let json = source_content_map(content).to_json_string();
+        let expected = format!("\"sourcesContent\":[{}]", escape(content));
+        assert!(json.contains(&expected), "content of {} bytes escaped differently", content.len());
+        let reparsed = SourceMap::from_json_string(&json).unwrap();
+        assert_eq!(reparsed.get_source_content(0), Some(content));
+    }
+
+    #[test]
+    fn encode_long_source_content_at_chunk_boundaries() {
+        // Either side of the chunking threshold.
+        assert_escapes_like_unchunked(&"x".repeat(ESCAPE_CHUNK_LEN));
+        assert_escapes_like_unchunked(&"x".repeat(ESCAPE_CHUNK_LEN + 1));
+
+        // A multi-byte char or an escape straddling or touching the first chunk boundary.
+        for (pad, ch) in [
+            (1, "é"),
+            (1, "中"),
+            (2, "中"),
+            (1, "👀"),
+            (2, "👀"),
+            (3, "👀"),
+            (0, "\""),
+            (1, "\""),
+            (1, "\\"),
+            (1, "\n"),
+            (1, "\u{1}"),
+            (1, "\u{2028}"),
+        ] {
+            let mut content = "x".repeat(ESCAPE_CHUNK_LEN - pad);
+            content.push_str(ch);
+            content.push_str(&"y".repeat(ESCAPE_CHUNK_LEN));
+            assert_escapes_like_unchunked(&content);
+        }
+
+        // Mixed 1- to 4-byte chars and escapes across several chunks; each prefix
+        // shifts where the boundaries land.
+        for prefix in ["", "x", "xx", "xxx"] {
+            let mut content = String::from(prefix);
+            while content.len() < 3 * ESCAPE_CHUNK_LEN + 7 {
+                content.push_str("ab\"c\\d\n\té中👀\u{1}\u{7f}\u{2028}");
+            }
+            assert_escapes_like_unchunked(&content);
+        }
+
+        // Escape-dense content outgrows the typical-case estimate and must still
+        // serialize correctly once the buffer grows.
+        assert_escapes_like_unchunked(&"\u{1}\"".repeat(2 * ESCAPE_CHUNK_LEN + 3));
+    }
+
+    #[test]
+    fn encode_long_source_content_capacity_stays_near_length() {
+        // ~1 MiB of ordinary source text (~6% of its bytes escaped).
+        let content = "  if (value) {\n    return compute(value, 'key');\n  }\n".repeat(20_000);
+        let mut names = vec![];
+        let mut sources = vec![];
+        let mut source_contents = vec![];
+        for i in 0..4 {
+            names.push(format!("name{i}").into());
+            sources.push(Some(format!("src/file{i}.js").into()));
+            source_contents.push(Some(content.as_str().into()));
+        }
+        let sm = SourceMap::new(
+            None,
+            names,
+            None,
+            sources,
+            source_contents,
+            vec![].into_boxed_slice(),
+            None,
+        );
+        let json = sm.to_json_string();
+        // Reserving the worst case (6x the string bytes) would leave ~5x the length unused.
+        assert!(
+            json.capacity() < json.len() + json.len() / 4,
+            "capacity {} for length {}",
+            json.capacity(),
+            json.len()
+        );
+        let reparsed = SourceMap::from_json_string(&json).unwrap();
+        assert!(reparsed.get_source_contents().all(|c| c == Some(content.as_str())));
     }
 }
