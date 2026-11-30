@@ -1,7 +1,10 @@
 use std::borrow::Cow;
 
 use super::*;
-use crate::{ConcatSourceMapBuilder, Error, SourceMap, SourceMapBuilder, Token};
+use crate::{
+    ConcatSourceMapBuilder, Error, PackedConcatSourceMapBuilder, PackedSourceMap, SourceMap,
+    SourceMapBuilder, Token,
+};
 
 const fn p(line: u32, column: u32) -> Position {
     Position::new(line, column)
@@ -994,6 +997,50 @@ fn concat_shifts_scope_info() {
     builder.add_sourcemap(&plain, 10);
     builder.add_sourcemap(&second, 20);
     assert_eq!(builder.into_sourcemap().to_json_string(), concat.to_json_string());
+}
+
+/// Packed maps carry scope information through parsing, serializing and unpacking, and join it
+/// as [`ConcatSourceMapBuilder`] does.
+#[test]
+fn packed_maps_keep_and_join_scope_info() {
+    let mut first = map_with(EXAMPLE_NAMES, &["file.js"]);
+    first.set_scope_info(&example_info()).unwrap();
+    first.tokens = vec![Token::new(0, 0, 0, 0, Some(0), Some(0))].into_boxed_slice();
+    let plain = map_with(&["unused"], &["plain.js"]);
+    let mut second = map_with(EXAMPLE_NAMES, &["other.js"]);
+    second.set_scope_info(&example_info()).unwrap();
+
+    let json = first.to_json_string();
+    let packed = PackedSourceMap::from_json_string(&json).unwrap();
+    assert_eq!(packed.to_json_string(), json);
+    assert_eq!(packed.to_json().scopes, first.to_json().scopes);
+    assert_eq!(packed.unpack().to_json_string(), json);
+    assert_eq!(packed.decode_scope_info(ScopeDecodeMode::Strict).unwrap(), Some(example_info()));
+    assert!(packed.get_encoded_scopes().unwrap().eq(first.get_encoded_scopes().unwrap()));
+    assert!(packed.get_encoded_ranges().unwrap().eq(first.get_encoded_ranges().unwrap()));
+    let mut cleared = packed.clone();
+    cleared.clear_scope_info();
+    assert!(cleared.get_encoded_scopes().is_none());
+    cleared.set_scope_info(&example_info()).unwrap();
+    assert_eq!(cleared.to_json_string(), json);
+
+    let inputs = [(&first, 0), (&plain, 10), (&second, 20)];
+    let packed_inputs = inputs.map(|(map, line)| (map.clone().into_packed(), line));
+    for enabled in [false, true] {
+        let expected =
+            ConcatSourceMapBuilder::from_sourcemaps(&inputs).with_scopes(enabled).into_sourcemap();
+        assert_eq!(expected.get_encoded_ranges().is_some(), enabled);
+        let borrowed = PackedConcatSourceMapBuilder::from_sourcemaps(
+            &packed_inputs.each_ref().map(|(map, line)| (map, *line)),
+        )
+        .with_scopes(enabled)
+        .into_sourcemap();
+        let owned = PackedConcatSourceMapBuilder::from_owned_sourcemaps(packed_inputs.to_vec())
+            .with_scopes(enabled)
+            .into_sourcemap();
+        assert_eq!(borrowed.to_json_string(), expected.to_json_string());
+        assert_eq!(owned.to_json_string(), expected.to_json_string());
+    }
 }
 
 #[test]

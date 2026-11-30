@@ -6,8 +6,9 @@ use std::borrow::Cow;
 use napi_derive::napi;
 
 use crate::error::{Error, Result};
+use crate::mappings::MAX_TOKEN_BYTES;
 use crate::token::INVALID_ID;
-use crate::{SourceMap, Token};
+use crate::{Mappings, PackedSourceMap, SourceMap, Token};
 
 /// See <https://tc39.es/ecma426/#sec-source-map-format>.
 // `FromNapiValue` is written by hand in `crate::napi`, to read `scopes` and `ranges` leniently.
@@ -98,6 +99,25 @@ where
 }
 
 pub fn decode(json: JSONSourceMap) -> Result<SourceMap<'static>> {
+    let (mut map, tokens) = decode_with(json, decode_mapping)?;
+    map.tokens = tokens.into_boxed_slice();
+    Ok(map)
+}
+
+/// Like [`decode`], with the mappings written straight into [`Mappings`].
+pub fn decode_packed(json: JSONSourceMap) -> Result<PackedSourceMap<'static>> {
+    let (map, mappings) = decode_with(json, decode_mapping_packed)?;
+    Ok(PackedSourceMap::from_raw(map, mappings))
+}
+
+/// Decode every field but the mappings into a [`SourceMap`] without tokens, and the mappings
+/// with `decode_mappings`, which is given the `mappings` field and the number of names and
+/// sources.
+#[inline(always)]
+fn decode_with<M, F: FnOnce(&str, usize, usize) -> Result<M>>(
+    json: JSONSourceMap,
+    decode_mappings: F,
+) -> Result<(SourceMap<'static>, M)> {
     if json.version != 3 {
         return Err(Error::BadJson(<serde_json::Error as serde::de::Error>::custom(format!(
             "unsupported source map version: {}",
@@ -106,8 +126,8 @@ pub fn decode(json: JSONSourceMap) -> Result<SourceMap<'static>> {
     }
     validate_ignore_list(json.ignore_list.as_deref(), json.sources.len())?;
 
-    let tokens = decode_mapping(&json.mappings, json.names.len(), json.sources.len())?;
-    Ok(SourceMap {
+    let mappings = decode_mappings(&json.mappings, json.names.len(), json.sources.len())?;
+    let map = SourceMap {
         file: json.file.map(Cow::Owned),
         names: json.names.into_iter().map(Cow::Owned).collect(),
         source_root: json.source_root.map(Cow::Owned),
@@ -116,13 +136,14 @@ pub fn decode(json: JSONSourceMap) -> Result<SourceMap<'static>> {
             .sources_content
             .map(|content| content.into_iter().map(|c| c.map(Cow::Owned)).collect())
             .unwrap_or_default(),
-        tokens: tokens.into_boxed_slice(),
+        tokens: Box::default(),
         token_chunks: None,
         ignore_list: json.ignore_list,
         debug_id: json.debug_id.map(Cow::Owned),
         scopes: json.scopes.map(|scopes| scopes.into_iter().map(|s| s.map(Cow::Owned)).collect()),
         ranges: json.ranges.map(|ranges| ranges.into_iter().map(Cow::Owned).collect()),
-    })
+    };
+    Ok((map, mappings))
 }
 
 // Serde's `borrow` attribute only specializes deserialization for a direct
@@ -340,14 +361,32 @@ fn resolve_ignore_list(
 }
 
 pub fn decode_from_string(value: &str) -> Result<SourceMap<'_>> {
+    let (mut map, tokens) = decode_from_string_with(value, decode_mapping)?;
+    map.tokens = tokens.into_boxed_slice();
+    Ok(map)
+}
+
+/// Like [`decode_from_string`], with the mappings written straight into [`Mappings`]:
+/// the tokens are never held as an array.
+pub fn decode_packed_from_string(value: &str) -> Result<PackedSourceMap<'_>> {
+    let (map, mappings) = decode_from_string_with(value, decode_mapping_packed)?;
+    Ok(PackedSourceMap::from_raw(map, mappings))
+}
+
+/// Like [`decode_with`], for a JSON string.
+#[inline(always)]
+fn decode_from_string_with<M, F: FnOnce(&str, usize, usize) -> Result<M>>(
+    value: &str,
+    decode_mappings: F,
+) -> Result<(SourceMap<'_>, M)> {
     let json: BorrowedJSONSourceMap<'_> = serde_json::from_str(value)?;
 
     let ignore_list = resolve_ignore_list(json.ignore_list, json.x_google_ignore_list)?;
     validate_ignore_list(ignore_list.as_deref(), json.sources.len())?;
 
-    let tokens = decode_mapping(&json.mappings, json.names.len(), json.sources.len())?;
+    let mappings = decode_mappings(&json.mappings, json.names.len(), json.sources.len())?;
 
-    Ok(SourceMap {
+    let map = SourceMap {
         file: json.file.map(|s| s.0),
         names: json.names.into_iter().map(|s| s.0).collect(),
         source_root: json.source_root.map(|s| s.0),
@@ -358,13 +397,14 @@ pub fn decode_from_string(value: &str) -> Result<SourceMap<'_>> {
             .into_iter()
             .map(|item| item.map(|s| s.0))
             .collect(),
-        tokens: tokens.into_boxed_slice(),
+        tokens: Box::default(),
         token_chunks: None,
         ignore_list,
         debug_id: json.debug_id.map(|s| s.0),
         scopes: json.scopes.0,
         ranges: json.ranges.0,
-    })
+    };
+    Ok((map, mappings))
 }
 
 fn validate_ignore_list(ignore_list: Option<&[u32]>, sources_len: usize) -> Result<()> {
@@ -466,6 +506,113 @@ fn decode_mapping(mapping: &str, names_len: usize, sources_len: usize) -> Result
     }
 
     Ok(tokens)
+}
+
+/// Decode the `mappings` field straight into [`Mappings`].
+///
+/// Both formats store a token as deltas under the same rules, so each segment's deltas are
+/// written as they are. The absolute values are tracked only to validate them.
+fn decode_mapping_packed(mapping: &str, names_len: usize, sources_len: usize) -> Result<Mappings> {
+    let mapping = mapping.as_bytes();
+
+    let mut mappings = Mappings::with_byte_capacity(estimate_byte_capacity(mapping));
+
+    let mut dst_col = 0u32;
+    let mut src_id = 0;
+    let mut src_line = 0;
+    let mut src_col = 0;
+    let mut name_id = 0;
+    // The generated position of the last token, and the lines passed since it.
+    let mut token_line = 0u32;
+    let mut token_col = 0u32;
+    let mut pending_lines = 0u32;
+
+    // The segments are read as in `decode_mapping`.
+    let mut cursor = 0usize;
+    let mut nums = [0i64; 5];
+    while cursor < mapping.len() {
+        match mapping[cursor] {
+            b',' => {
+                // Empty segment, skip.
+                cursor += 1;
+            }
+            b';' => {
+                // New destination line. Destination columns are line-relative.
+                pending_lines = pending_lines.wrapping_add(1);
+                dst_col = 0;
+                cursor += 1;
+            }
+            _ => {
+                let nums_len = parse_vlq_segment_into(mapping, &mut cursor, &mut nums)?;
+
+                // `nums[0]` is always generated column delta.
+                let new_dst_col = i64::from(dst_col) + nums[0];
+                dst_col = u32::try_from(new_dst_col).map_err(|_| Error::BadSegmentSize(0))?;
+
+                let mut source = None;
+                let mut name = None;
+
+                if nums_len > 1 {
+                    if nums_len != 4 && nums_len != 5 {
+                        return Err(Error::BadSegmentSize(nums_len as u32));
+                    }
+
+                    // Source/name fields are also delta-encoded.
+                    let new_src_id = i64::from(src_id) + nums[1];
+                    if new_src_id < 0 || new_src_id >= sources_len as i64 {
+                        return Err(Error::BadSourceReference(src_id));
+                    }
+                    src_id = new_src_id as u32;
+
+                    let new_src_line = i64::from(src_line) + nums[2];
+                    src_line = u32::try_from(new_src_line).map_err(|_| Error::BadSegmentSize(0))?;
+
+                    let new_src_col = i64::from(src_col) + nums[3];
+                    src_col = u32::try_from(new_src_col).map_err(|_| Error::BadSegmentSize(0))?;
+                    source = Some((nums[1], nums[2], nums[3]));
+
+                    if nums_len > 4 {
+                        name_id = u32::try_from(i64::from(name_id) + nums[4])
+                            .map_err(|_| Error::BadNameReference(INVALID_ID))?;
+                        if name_id as usize >= names_len {
+                            return Err(Error::BadNameReference(name_id));
+                        }
+                        name = Some(nums[4]);
+                    }
+                }
+
+                if mappings.spare_bytes() < MAX_TOKEN_BYTES {
+                    reserve_for_remaining(&mut mappings, mapping.len() - cursor);
+                }
+                mappings.write(i64::from(pending_lines), nums[0], source, name);
+                token_line = token_line.wrapping_add(pending_lines);
+                token_col = dst_col;
+                pending_lines = 0;
+            }
+        }
+    }
+
+    mappings.set_end(token_line, token_col, src_id, src_line, src_col, name_id);
+    mappings.release_spare();
+    Ok(mappings)
+}
+
+/// Pick a byte capacity for the [`Mappings`] that `decode_mapping_packed` fills.
+///
+/// Real maps take a little more than half a byte of [`Mappings`] for each byte of VLQ, so this
+/// rarely needs to grow, and [`Mappings::write`] always finds room for a token at the start.
+/// `decode_mapping_packed` releases what is left over when it is a lot.
+fn estimate_byte_capacity(mapping: &[u8]) -> usize {
+    mapping.len() / 8 * 5 + MAX_TOKEN_BYTES
+}
+
+/// Make room for the tokens of the `remaining` bytes of VLQ, when the estimate was short.
+///
+/// [`Mappings::write`] would double the buffer, and copy it, to make room for one token.
+#[cold]
+#[inline(never)]
+fn reserve_for_remaining(mappings: &mut Mappings, remaining: usize) {
+    mappings.reserve_bytes(remaining / 8 * 5 + MAX_TOKEN_BYTES);
 }
 
 /// Fast path for the dominant sourcemap segment shapes: a 4- or 5-field
@@ -605,6 +752,10 @@ fn estimate_token_capacity(mapping: &[u8]) -> usize {
 /// `rv` for the first 5 fields (the maximum valid segment size). If the segment
 /// contains more than 5 fields, we keep parsing and counting so the caller can
 /// reject it with `BadSegmentSize` carrying the true field count.
+///
+/// Always inlined: it runs once per segment, and with two callers (`decode_mapping` and
+/// `decode_mapping_packed`) the compiler stops inlining it on its own, which costs a few percent.
+#[inline(always)]
 fn parse_vlq_segment_into(mapping: &[u8], cursor: &mut usize, rv: &mut [i64; 5]) -> Result<usize> {
     // The dominant segment shape in real bundler output (~95%) is 4 or 5
     // single-byte VLQ values; decode it branch-light, leaving multi-byte

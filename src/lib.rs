@@ -4,7 +4,9 @@ mod decode;
 mod encode;
 mod error;
 mod lookup_cursor;
+mod mappings;
 mod owned_sourcemap;
+mod packed;
 mod scopes;
 mod sourcemap;
 mod sourcemap_builder;
@@ -18,7 +20,9 @@ pub use concat_sourcemap_builder::ConcatSourceMapBuilder;
 pub use decode::JSONSourceMap;
 pub use error::Error;
 pub use lookup_cursor::LookupCursor;
+pub use mappings::{Mappings, MappingsIter};
 pub use owned_sourcemap::OwnedSourceMap;
+pub use packed::{PackedConcatSourceMapBuilder, PackedSourceMap};
 pub use scopes::{
     Binding, GeneratedRange, OriginalPosition, OriginalScope, Position, ScopeDecodeMode, ScopeInfo,
     ScopeRef, StackFrameType,

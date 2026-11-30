@@ -54,6 +54,40 @@ pub(crate) struct ScopeInput<'a> {
 }
 
 impl<'a> ScopeInput<'a> {
+    /// The scope information of a map with `names_len` names and `sources_len` sources, added at
+    /// `offsets`, or `None` when it has none.
+    pub(crate) fn new(
+        scopes: Option<Vec<Option<Cow<'a, str>>>>,
+        ranges: Option<Vec<Cow<'a, str>>>,
+        names_len: usize,
+        sources_len: usize,
+        offsets: Offsets,
+    ) -> Option<Self> {
+        (scopes.is_some() || ranges.is_some()).then_some(Self {
+            scopes,
+            ranges,
+            names_len,
+            sources_len,
+            offsets,
+        })
+    }
+
+    /// Like [`new`](Self::new), borrowing the scope information of `sourcemap`.
+    pub(crate) fn borrowed(sourcemap: &'a SourceMap<'_>, offsets: Offsets) -> Option<Self> {
+        Self::new(
+            sourcemap.scopes.as_ref().map(|scopes| {
+                scopes.iter().map(|scope| scope.as_deref().map(Cow::Borrowed)).collect()
+            }),
+            sourcemap
+                .ranges
+                .as_ref()
+                .map(|ranges| ranges.iter().map(|segment| Cow::Borrowed(&**segment)).collect()),
+            sourcemap.names.len(),
+            sourcemap.sources.len(),
+            offsets,
+        )
+    }
+
     /// The input's `scopes` entries and `ranges` segments, shifted by its offsets so they refer to
     /// the combined generated code, `sources` and `names`.
     ///
@@ -238,18 +272,12 @@ impl<'a> ConcatSourceMapBuilder<'a> {
         self.pad_source_contents();
         self.names.extend(sourcemap.get_names().map(Cow::Borrowed));
 
-        self.add_scope_info(
-            sourcemap.scopes.as_ref().map(|scopes| {
-                scopes.iter().map(|scope| scope.as_deref().map(Cow::Borrowed)).collect()
-            }),
-            sourcemap
-                .ranges
-                .as_ref()
-                .map(|ranges| ranges.iter().map(|segment| Cow::Borrowed(&**segment)).collect()),
-            sourcemap.names.len(),
-            sourcemap.sources.len(),
+        if let Some(input) = ScopeInput::borrowed(
+            sourcemap,
             Offsets { line: line_offset, source: source_offset, name: name_offset },
-        );
+        ) {
+            self.scope_inputs.push(input);
+        }
         self.add_tokens(&sourcemap.tokens, line_offset, source_offset, name_offset);
     }
 
@@ -274,28 +302,16 @@ impl<'a> ConcatSourceMapBuilder<'a> {
         self.pad_source_contents();
         self.names.extend(parts.names);
 
-        self.add_scope_info(
+        if let Some(input) = ScopeInput::new(
             parts.scopes,
             parts.ranges,
             names_len,
             sources_len,
             Offsets { line: line_offset, source: source_offset, name: name_offset },
-        );
-        self.add_tokens(&parts.tokens, line_offset, source_offset, name_offset);
-    }
-
-    /// Record one input map's `scopes` and `ranges` with the offsets it is added at.
-    fn add_scope_info(
-        &mut self,
-        scopes: Option<Vec<Option<Cow<'a, str>>>>,
-        ranges: Option<Vec<Cow<'a, str>>>,
-        names_len: usize,
-        sources_len: usize,
-        offsets: Offsets,
-    ) {
-        if scopes.is_some() || ranges.is_some() {
-            self.scope_inputs.push(ScopeInput { scopes, ranges, names_len, sources_len, offsets });
+        ) {
+            self.scope_inputs.push(input);
         }
+        self.add_tokens(&parts.tokens, line_offset, source_offset, name_offset);
     }
 
     /// Append `tokens` to `self.tokens`, translated by `line_offset` / `source_offset` /
@@ -411,7 +427,7 @@ impl<'a> ConcatSourceMapBuilder<'a> {
 /// Join the scope information of the input maps, with `null` entries for the sources of maps
 /// without any, so `scopes` stays index-aligned with the `sources_len` combined sources.
 #[expect(clippy::type_complexity)]
-fn join_scope_inputs(
+pub(crate) fn join_scope_inputs(
     inputs: Vec<ScopeInput<'_>>,
     sources_len: usize,
 ) -> (Option<Vec<Option<Cow<'_, str>>>>, Option<Vec<Cow<'_, str>>>) {
