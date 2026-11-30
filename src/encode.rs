@@ -140,13 +140,11 @@ pub fn encode_to_string(sourcemap: &SourceMap<'_>) -> String {
     }
 
     contents.push("\"names\":[");
-    // Names and sources are identifiers and paths, short enough to escape directly: skipping
-    // the length check of `push_json_str` for each one is measurable on maps with many names.
-    contents.push_list(sourcemap.names.iter(), |s, out| out.push_json_str_unchunked(s));
+    contents.push_list(sourcemap.names.iter(), |s, out| out.push_json_str(s));
 
     contents.push("],\"sources\":[");
     contents.push_list(sourcemap.sources.iter(), |source, out| match source {
-        Some(source) => out.push_json_str_unchunked(source),
+        Some(source) => out.push_json_str(source),
         None => out.push("null"),
     });
 
@@ -154,7 +152,7 @@ pub fn encode_to_string(sourcemap: &SourceMap<'_>) -> String {
         let source_contents = &sourcemap.source_contents;
         contents.push("],\"sourcesContent\":[");
         contents.push_list(source_contents.iter(), |v, out| match v {
-            Some(s) => out.push_json_str(s),
+            Some(s) => out.push_long_json_str(s),
             None => out.push("null"),
         });
     }
@@ -191,8 +189,8 @@ pub fn encode_to_string(sourcemap: &SourceMap<'_>) -> String {
     contents.consume()
 }
 
-/// Strings longer than this are escaped in chunks of at most this many bytes, through a
-/// scratch buffer (see `PreAllocatedString::push_json_str`).
+/// Strings longer than this are escaped in chunks of at most this many bytes
+/// (see `PreAllocatedString::push_long_json_str`).
 const ESCAPE_CHUNK_LEN: usize = 16 * 1024;
 
 /// Spare capacity `escape_into` reserves past the end of its destination to escape `len`
@@ -504,79 +502,70 @@ unsafe fn push_bytes_unchecked(out: &mut String, b: u8, repeats: u32) {
 }
 
 /// A preallocated JSON string buffer that grows as needed.
-struct PreAllocatedString {
-    buf: String,
-    /// Escape output for one chunk of a long string; allocated on first use.
-    scratch: Vec<u8>,
-}
+#[repr(transparent)]
+struct PreAllocatedString(String);
 
 impl Deref for PreAllocatedString {
     type Target = String;
 
     fn deref(&self) -> &Self::Target {
-        &self.buf
+        &self.0
     }
 }
 
 impl DerefMut for PreAllocatedString {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.buf
+        &mut self.0
     }
 }
 
 impl PreAllocatedString {
     fn new(estimated_capacity: usize) -> Self {
-        Self { buf: String::with_capacity(estimated_capacity), scratch: Vec::new() }
+        Self(String::with_capacity(estimated_capacity))
     }
 
     #[inline]
     fn push(&mut self, s: &str) {
-        self.buf.push_str(s);
+        self.0.push_str(s);
     }
 
     /// Append `value` as a JSON string literal, quotes included.
+    ///
+    /// `escape_into` reserves six times its input past the end of the buffer, so use this
+    /// only for strings that are short in practice, and `push_long_json_str` otherwise.
     #[inline]
     fn push_json_str(&mut self, value: &str) {
+        escape_into(value, self.as_mut_vec());
+    }
+
+    /// Like `push_json_str`, but escapes strings longer than `ESCAPE_CHUNK_LEN` in chunks,
+    /// so the buffer never grows by six times the whole string.
+    #[inline]
+    fn push_long_json_str(&mut self, value: &str) {
         if value.len() <= ESCAPE_CHUNK_LEN {
-            self.push_json_str_unchunked(value);
+            self.push_json_str(value);
         } else {
             self.push_json_str_chunked(value);
         }
     }
 
-    /// Like `push_json_str`, but always escapes `value` in one call, so `buf` gets the spare
-    /// capacity `escape_into` reserves for all of it. Correct for any string; use it for
-    /// strings that are short in practice.
-    #[inline]
-    fn push_json_str_unchunked(&mut self, value: &str) {
-        // SAFETY: `escape_into` appends valid UTF-8.
-        escape_into(value, unsafe { self.buf.as_mut_vec() });
-    }
-
-    /// `escape_into` reserves six times its input past the end of its destination, however
-    /// little of that the escaped output uses. Escaping a long string (typically a
-    /// `sourcesContent` entry) straight into `buf` would grow `buf` by that much, so escape it
-    /// in bounded chunks through `scratch` instead and copy only the escaped bytes over.
     #[inline(never)]
     fn push_json_str_chunked(&mut self, value: &str) {
-        // SAFETY: only `"` and escaped chunks of valid UTF-8 are appended.
-        let out = unsafe { self.buf.as_mut_vec() };
-        let scratch = &mut self.scratch;
+        let out = self.as_mut_vec();
         out.push(b'"');
         let mut rest = value;
         while !rest.is_empty() {
-            // JSON escaping maps each char independently, so escaping a string piecewise at
-            // char boundaries produces the same bytes as escaping it whole. A char is at most
-            // four bytes, so every chunk is non-empty.
+            // JSON escaping maps each char independently, so escaping at char boundaries
+            // gives the same bytes as escaping the whole string. Chunks are never empty.
             let (chunk, tail) = rest.split_at(rest.floor_char_boundary(ESCAPE_CHUNK_LEN));
-            scratch.clear();
-            // Pass `&&str` so this call gets its own instance of `escape_into`. Sharing the
-            // `&str` instance with `push_json_str` stops LLVM from inlining it there, which
-            // costs ~2% on serialize benchmarks made of many short strings.
+            let start = out.len();
+            // `&&str` gives this call its own instance of `escape_into`; sharing the `&str`
+            // one stops LLVM from inlining it into `push_json_str` (~2% on serialize).
             #[expect(clippy::needless_borrows_for_generic_args)]
-            escape_into(&chunk, scratch);
+            escape_into(&chunk, out);
             // Drop the quotes `escape_into` puts around each chunk.
-            out.extend_from_slice(&scratch[1..scratch.len() - 1]);
+            out.pop();
+            out.remove(start);
             rest = tail;
         }
         out.push(b'"');
@@ -593,14 +582,19 @@ impl PreAllocatedString {
         encode(first, self);
 
         for other in iter {
-            self.buf.push(',');
+            self.0.push(',');
             encode(other, self);
         }
     }
 
+    fn as_mut_vec(&mut self) -> &mut Vec<u8> {
+        // SAFETY: callers only append valid UTF-8 from JSON escaping or ASCII text.
+        unsafe { self.0.as_mut_vec() }
+    }
+
     #[inline]
     fn consume(self) -> String {
-        self.buf
+        self.0
     }
 }
 
