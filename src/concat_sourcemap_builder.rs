@@ -337,30 +337,24 @@ impl<'a> ConcatSourceMapBuilder<'a> {
             );
         }
 
-        // Unmapped segments only encode the generated column, so original coordinates and the
-        // source id must carry over from the last mapped token. Scan the appended tokens for
-        // that token and the last name; if absent, keep the previous chunk's baseline.
-        // Skip the unmapped tail once, then search only for the id still missing.
-        // A fully unmapped chunk is visited once rather than once for each id.
+        // Unmapped segments only encode the generated column, so the source id, original
+        // coordinates and name carry over from the last mapped token. A name is only written for
+        // a mapped token, so the name of an unmapped token is not part of the baseline. Scan the
+        // appended tokens back to the last mapped token, then, if it has no name, on to the last
+        // mapped token with one. Keep the previous chunk's baseline for an id that is absent.
+        // A fully unmapped chunk is visited once.
         let mut appended = self.tokens[start..].iter().rev();
-        let (mut prev_source, mut prev_name_id) = (None, None);
-        for token in appended.by_ref() {
-            prev_source =
-                token.get_source_id().map(|id| (id, token.get_src_line(), token.get_src_col()));
+        let mut prev_name_id = None;
+        let prev_source = appended.by_ref().find_map(|token| {
+            let source_id = token.get_source_id()?;
             prev_name_id = token.get_name_id();
-            if prev_source.is_some() || prev_name_id.is_some() {
-                break;
-            }
+            Some((source_id, token.get_src_line(), token.get_src_col()))
+        });
+        if let Some(prev_source) = prev_source {
+            self.token_chunk_prev_source = prev_source;
         }
-        self.token_chunk_prev_source = prev_source
-            .or_else(|| {
-                appended.find_map(|token| {
-                    token.get_source_id().map(|id| (id, token.get_src_line(), token.get_src_col()))
-                })
-            })
-            .unwrap_or(self.token_chunk_prev_source);
         self.token_chunk_prev_name_id = prev_name_id
-            .or_else(|| appended.find_map(Token::get_name_id))
+            .or_else(|| appended.find_map(|token| token.get_source_id().and(token.get_name_id())))
             .unwrap_or(chunk_prev_name_id);
 
         // Record the chunk once boundary dedup has settled the actual end index.
@@ -493,6 +487,38 @@ mod tests {
         let json = map.to_json_string();
         let decoded = SourceMap::from_json_string(&json).unwrap();
         assert_eq!(decoded.tokens, map.tokens);
+    }
+
+    /// The name of an unmapped token is not written, so the next map's names must not be
+    /// encoded relative to it.
+    #[test]
+    fn unmapped_token_names_do_not_move_the_name_baseline() {
+        let first = SourceMap::new(
+            None,
+            vec![Cow::Borrowed("a"), Cow::Borrowed("b")],
+            None,
+            vec![Some(Cow::Borrowed("first.js"))],
+            vec![],
+            vec![Token::new(0, 0, 0, 0, Some(0), Some(0)), Token::new(0, 1, 0, 0, None, Some(1))]
+                .into_boxed_slice(),
+            None,
+        );
+        let second = SourceMap::new(
+            None,
+            vec![Cow::Borrowed("c")],
+            None,
+            vec![Some(Cow::Borrowed("second.js"))],
+            vec![],
+            vec![Token::new(0, 0, 0, 0, Some(0), Some(0))].into_boxed_slice(),
+            None,
+        );
+        let map =
+            ConcatSourceMapBuilder::from_sourcemaps(&[(&first, 0), (&second, 1)]).into_sourcemap();
+        assert_eq!(map.to_json().mappings, "AAAAA,C;ACAAE");
+        let json = map.to_json_string();
+        let decoded = SourceMap::from_json_string(&json).unwrap();
+        let last = decoded.get_tokens().last().unwrap();
+        assert_eq!(decoded.get_name(last.get_name_id().unwrap()), Some("c"));
     }
 
     fn build_test_inputs() -> [SourceMap<'static>; 3] {
