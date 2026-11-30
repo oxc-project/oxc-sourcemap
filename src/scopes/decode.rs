@@ -417,12 +417,12 @@ impl Decoder {
                         RelativeCallSite::Column { column_offset } => OriginalPosition::new(
                             parent.source_index,
                             parent_start.line,
-                            to_u32(u64::from(parent_start.column) + column_offset)?,
+                            add(parent_start.column, column_offset)?,
                         ),
                         RelativeCallSite::LineColumn { line_offset, column, .. } => {
                             OriginalPosition::new(
                                 parent.source_index,
-                                to_u32(u64::from(parent_start.line) + line_offset)?,
+                                add(parent_start.line, line_offset)?,
                                 to_u32(column)?,
                             )
                         }
@@ -525,9 +525,9 @@ impl PositionAccumulator {
     /// otherwise.
     fn accumulate(&mut self, line: u64, column: u64) -> Result<Position> {
         if line == 0 {
-            self.column = to_u32(u64::from(self.column) + column)?;
+            self.column = add(self.column, column)?;
         } else {
-            self.line = to_u32(u64::from(self.line) + line)?;
+            self.line = add(self.line, line)?;
             self.column = to_u32(column)?;
         }
         Ok(Position::new(self.line, self.column))
@@ -536,6 +536,11 @@ impl PositionAccumulator {
 
 fn to_u32(value: u64) -> Result<u32> {
     u32::try_from(value).map_err(|_| Error::VlqOverflow)
+}
+
+/// Apply a relative offset to a coordinate, failing when the result does not fit in a `u32`.
+fn add(base: u32, offset: u64) -> Result<u32> {
+    u64::from(base).checked_add(offset).ok_or(Error::VlqOverflow).and_then(to_u32)
 }
 
 /// Split an encoded string into its comma-separated items. An empty string has no items.

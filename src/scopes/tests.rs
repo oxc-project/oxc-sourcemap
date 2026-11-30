@@ -565,6 +565,36 @@ fn malformed_strings() {
 }
 
 #[test]
+fn position_offset_overflow() {
+    // `////////////P` is `u64::MAX`, which overflows when added to a non-zero position.
+    const MAX: &str = "////////////P";
+    // Source 0 scopes: "outer" at 2:4 containing the stack frame "inner" at 3:8.
+    let nested = r#""BACE,BEBI,CBA,CBA""#;
+    for (scopes, ranges, case) in [
+        (format!(r#""BAAB,CA{MAX}""#), String::new(), "scope end column"),
+        (format!(r#""BACA,C{MAX}A""#), String::new(), "scope end line"),
+        ("null".into(), format!("EAB,F{MAX}"), "range end column"),
+        ("null".into(), format!("EBBB,F{MAX}A"), "range end line"),
+        ("null".into(), format!("EAB,HAA{MAX}A,FA"), "sub-range binding column"),
+        (nested.into(), format!("ECAAA,ECKAC,J{MAX},FK,FU"), "relative call site column"),
+        (nested.into(), format!("ECAAA,ECKAC,J{MAX}A,FK,FU"), "relative call site line"),
+    ] {
+        let json = json_map(
+            r#"[]"#,
+            r#"["a.js"]"#,
+            &format!(r#","scopes":[{scopes}],"ranges":["{ranges}"]"#),
+        );
+        assert!(matches!(decode_strict(&json), Err(Error::VlqOverflow)), "{case}");
+        // Lax mode drops the string that overflowed.
+        let info = decode_lax(&json).unwrap();
+        assert!(info.ranges.is_empty(), "{case}");
+        if ranges.is_empty() {
+            assert_eq!(info.scopes, [None], "{case}");
+        }
+    }
+}
+
+#[test]
 fn absent_and_empty_fields() {
     let json = json_map(r#"[]"#, r#"["a.js"]"#, "");
     assert_eq!(decode_strict(&json).unwrap(), None);
