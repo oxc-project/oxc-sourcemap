@@ -99,8 +99,9 @@ pub(crate) struct RawToken {
 impl Mappings {
     /// Create empty mappings with room for about `tokens` tokens.
     pub fn with_capacity(tokens: usize) -> Self {
-        // Real maps need about three bytes for each token.
-        Self { bytes: Vec::with_capacity(tokens.saturating_mul(3)), ..Self::default() }
+        // Real maps take three to four bytes for each token. Too little room costs a copy into
+        // a buffer twice the size, and too much stays unused until `shrink_to_fit`.
+        Self::with_byte_capacity(tokens.saturating_mul(4))
     }
 
     /// Create empty mappings with room for `bytes` bytes of encoded tokens.
@@ -145,17 +146,28 @@ impl Mappings {
         self.bytes.reserve(bytes);
     }
 
-    /// Release unused capacity. Call this before holding mappings that are complete.
-    pub fn shrink_to_fit(&mut self) {
-        self.bytes.shrink_to_fit();
+    /// Reserve room for exactly `bytes` more bytes of encoded tokens, without the doubling of
+    /// [`reserve_bytes`](Self::reserve_bytes).
+    pub(crate) fn reserve_exact_bytes(&mut self, bytes: usize) {
+        self.bytes.reserve_exact(bytes);
     }
 
-    /// Release unused capacity when it is a lot: more than 64 bytes and more than an eighth of
-    /// the length. Shrinking reallocates and copies, which costs more than a little spare room.
+    /// Release unused capacity. Call this before holding mappings that are complete.
+    ///
+    /// The bytes move into an allocation of their size. `Vec::shrink_to_fit` can leave the
+    /// memory in use: allocators such as mimalloc keep a block in place when it shrinks by less
+    /// than half.
+    pub fn shrink_to_fit(&mut self) {
+        if self.bytes.capacity() > self.bytes.len() {
+            self.bytes = self.bytes.as_slice().to_vec();
+        }
+    }
+
+    /// [`shrink_to_fit`](Self::shrink_to_fit) when the unused capacity is more than an eighth of
+    /// the length, which is worth a copy.
     pub(crate) fn release_spare(&mut self) {
-        let spare = self.bytes.capacity() - self.bytes.len();
-        if spare > 64 && spare > self.bytes.len() / 8 {
-            self.bytes.shrink_to_fit();
+        if self.spare_bytes() > self.bytes.len() / 8 {
+            self.shrink_to_fit();
         }
     }
 
@@ -166,20 +178,7 @@ impl Mappings {
 
     /// The last token.
     pub fn last(&self) -> Option<Token> {
-        if self.len == 0 {
-            return None;
-        }
-        let end = &self.end;
-        let mut token = Token::unmapped(end.dst_line, end.dst_col);
-        if self.last_tag & TAG_MAPPED != 0 {
-            token.source_id = end.source_id;
-            token.src_line = end.src_line;
-            token.src_col = end.src_col;
-        }
-        if self.last_tag & TAG_NAMED != 0 {
-            token.name_id = end.name_id;
-        }
-        Some(token)
+        (self.len != 0).then(|| token_at(&self.end, self.last_tag))
     }
 
     /// Add a token after the last one.
@@ -200,21 +199,22 @@ impl Mappings {
         {
             end.dst_col = token.dst_col;
             end.src_col = token.src_col;
-            let tag = ((dst_col as u8 + 1) << 4) | TAG_MAPPED | TAG_SAME_SOURCE_LINE;
-            let zigzag = ((src_col << 1) ^ (src_col >> 63)) as u8;
-            self.bytes.extend_from_slice(&[tag, zigzag]);
-            self.last_tag = TAG_MAPPED;
-            self.len += 1;
+            self.write_short(dst_col as u8, src_col);
             return;
         }
-        self.push_any(token);
-    }
-
-    /// Add a token of any shape after the last one.
-    #[inline(always)]
-    fn push_any(&mut self, token: Token) {
         let (dst_line, dst_col, source, name) = deltas(&mut self.end, token);
         self.write(dst_line, dst_col, source, name);
+    }
+
+    /// Write the usual token in two bytes: a generated column step in `0..15` on the same
+    /// line, the same source and original line as the previous mapped token, an original column
+    /// step in `-64..64`, and no name. The caller keeps `end` and `first_mapped` up to date.
+    #[inline(always)]
+    fn write_short(&mut self, dst_col: u8, src_col: i64) {
+        let tag = ((dst_col + 1) << 4) | TAG_MAPPED | TAG_SAME_SOURCE_LINE;
+        self.bytes.extend_from_slice(&[tag, zigzag(src_col) as u8]);
+        self.last_tag = TAG_MAPPED;
+        self.len += 1;
     }
 
     /// Write one token given as deltas. The caller keeps [`Self::end`] up to date,
@@ -228,17 +228,12 @@ impl Mappings {
         name: Option<i64>,
     ) {
         let at = self.bytes.len();
-        // The usual token, as in `push`: two bytes.
         if let (0, 0..15, Some((0, 0, src_col @ -64..64)), None) = (dst_line, dst_col, source, name)
         {
-            let tag = ((dst_col as u8 + 1) << 4) | TAG_MAPPED | TAG_SAME_SOURCE_LINE;
-            let zigzag = ((src_col << 1) ^ (src_col >> 63)) as u8;
-            self.bytes.extend_from_slice(&[tag, zigzag]);
             if self.first_mapped == NONE {
                 self.first_mapped = at as u32;
             }
-            self.last_tag = TAG_MAPPED;
-            self.len += 1;
+            self.write_short(dst_col as u8, src_col);
             return;
         }
         self.bytes.reserve(MAX_TOKEN_BYTES);
@@ -295,15 +290,15 @@ impl Mappings {
 
         // The first token of `other` is relative to the zero state, so its deltas are its values.
         let raw = read_raw(bytes, &mut pos);
-        let mut first = Token::unmapped(raw.dst_line as u32 + line_offset, raw.dst_col as u32);
-        if raw.tag & TAG_MAPPED != 0 {
-            first.source_id = raw.source_id as u32 + source_offset;
-            first.src_line = raw.src_line as u32;
-            first.src_col = raw.src_col as u32;
-        }
-        if raw.tag & TAG_NAMED != 0 {
-            first.name_id = raw.name_id as u32 + name_offset;
-        }
+        let values = State {
+            dst_line: raw.dst_line as u32,
+            dst_col: raw.dst_col as u32,
+            source_id: raw.source_id as u32,
+            src_line: raw.src_line as u32,
+            src_col: raw.src_col as u32,
+            name_id: raw.name_id as u32,
+        };
+        let first = token_at(&values, raw.tag).translated(line_offset, source_offset, name_offset);
         let duplicate = self.last() == Some(first);
         if !duplicate {
             self.push(first);
@@ -386,24 +381,6 @@ impl Extend<Token> for Mappings {
     }
 }
 
-impl From<Vec<Token>> for Mappings {
-    fn from(tokens: Vec<Token>) -> Self {
-        Self::from_tokens(tokens)
-    }
-}
-
-impl From<Box<[Token]>> for Mappings {
-    fn from(tokens: Box<[Token]>) -> Self {
-        Self::from_tokens(tokens)
-    }
-}
-
-impl From<&[Token]> for Mappings {
-    fn from(tokens: &[Token]) -> Self {
-        Self::from_tokens(tokens.iter().copied())
-    }
-}
-
 impl<'a> IntoIterator for &'a Mappings {
     type Item = Token;
     type IntoIter = MappingsIter<'a>;
@@ -411,6 +388,21 @@ impl<'a> IntoIterator for &'a Mappings {
     fn into_iter(self) -> MappingsIter<'a> {
         self.tokens()
     }
+}
+
+/// The token at `state`, with the source and the name when `tag` says it has them.
+#[inline]
+fn token_at(state: &State, tag: u8) -> Token {
+    let mut token = Token::unmapped(state.dst_line, state.dst_col);
+    if tag & TAG_MAPPED != 0 {
+        token.source_id = state.source_id;
+        token.src_line = state.src_line;
+        token.src_col = state.src_col;
+    }
+    if tag & TAG_NAMED != 0 {
+        token.name_id = state.name_id;
+    }
+    token
 }
 
 /// A token as deltas: generated line, generated column, source (id, line, column), name.
@@ -500,13 +492,19 @@ fn delta(value: u32, prev: u32) -> i64 {
     i64::from(value) - i64::from(prev)
 }
 
+/// `value` with its sign moved to the lowest bit, so small values of either sign are small.
+#[inline(always)]
+fn zigzag(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
 /// Write `value` as a zigzag LEB128 varint at `out`. Returns the position after it.
 ///
 /// # SAFETY
 /// `out` must be valid for writes of ten bytes.
 #[inline(always)]
 unsafe fn write_varint(mut out: *mut u8, value: i64) -> *mut u8 {
-    let mut zigzag = ((value << 1) ^ (value >> 63)) as u64;
+    let mut zigzag = zigzag(value);
     // SAFETY: a `u64` has at most ten groups of seven bits, and the caller provides ten bytes.
     unsafe {
         while zigzag >= 0x80 {

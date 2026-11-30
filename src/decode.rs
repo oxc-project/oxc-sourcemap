@@ -514,8 +514,11 @@ fn decode_mapping(mapping: &str, names_len: usize, sources_len: usize) -> Result
 /// written as they are. The absolute values are tracked only to validate them.
 fn decode_mapping_packed(mapping: &str, names_len: usize, sources_len: usize) -> Result<Mappings> {
     let mapping = mapping.as_bytes();
+    if mapping.is_empty() {
+        return Ok(Mappings::default());
+    }
 
-    let mut mappings = Mappings::with_byte_capacity(estimate_byte_capacity(mapping));
+    let mut mappings = Mappings::with_byte_capacity(estimate_byte_capacity(mapping.len()));
 
     let mut dst_col = 0u32;
     let mut src_id = 0;
@@ -599,20 +602,21 @@ fn decode_mapping_packed(mapping: &str, names_len: usize, sources_len: usize) ->
 
 /// Pick a byte capacity for the [`Mappings`] that `decode_mapping_packed` fills.
 ///
-/// Real maps take a little more than half a byte of [`Mappings`] for each byte of VLQ, so this
-/// rarely needs to grow, and [`Mappings::write`] always finds room for a token at the start.
-/// `decode_mapping_packed` releases what is left over when it is a lot.
-fn estimate_byte_capacity(mapping: &[u8]) -> usize {
-    mapping.len() / 8 * 5 + MAX_TOKEN_BYTES
+/// Real maps take a little more than half a byte of [`Mappings`] for each byte of VLQ (0.53 for
+/// the perf fixtures), so this rarely needs to grow, and [`Mappings::write`] always finds room
+/// for a token at the start. The room left over stays under the eighth of the length that
+/// `decode_mapping_packed` would copy the bytes to release.
+fn estimate_byte_capacity(vlq_len: usize) -> usize {
+    vlq_len / 16 * 9 + MAX_TOKEN_BYTES
 }
 
 /// Make room for the tokens of the `remaining` bytes of VLQ, when the estimate was short.
 ///
-/// [`Mappings::write`] would double the buffer, and copy it, to make room for one token.
+/// [`Mappings::write`] would double the buffer to make room for one token.
 #[cold]
 #[inline(never)]
 fn reserve_for_remaining(mappings: &mut Mappings, remaining: usize) {
-    mappings.reserve_bytes(remaining / 8 * 5 + MAX_TOKEN_BYTES);
+    mappings.reserve_exact_bytes(estimate_byte_capacity(remaining));
 }
 
 /// Fast path for the dominant sourcemap segment shapes: a 4- or 5-field

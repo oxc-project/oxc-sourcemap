@@ -45,6 +45,12 @@ fn encode_with(sourcemap: &SourceMap<'_>, mappings: String) -> JSONSourceMap {
     }
 }
 
+/// A `data:` URL for the source map JSON `json`.
+pub fn data_url(json: &str) -> String {
+    let base_64_str = base64_simd::STANDARD.encode_to_string(json.as_bytes());
+    format!("data:application/json;charset=utf-8;base64,{base_64_str}")
+}
+
 pub fn encode_to_string(sourcemap: &SourceMap<'_>) -> String {
     encode_to_string_with(sourcemap, estimate_mappings_length(sourcemap), |output| {
         serialize_sourcemap_mappings(sourcemap, output);
@@ -256,6 +262,9 @@ fn serialize_sourcemap_mappings(sm: &SourceMap<'_>, output: &mut String) {
 // Max length of a single VLQ encoding
 const MAX_VLQ_BYTES: usize = 7;
 
+// Max length of a segment: five VLQ encodings.
+const MAX_TOTAL_VLQ_BYTES: usize = 5 * MAX_VLQ_BYTES;
+
 fn serialize_mappings(tokens: &[Token], token_chunk: &TokenChunk, output: &mut String) {
     let TokenChunk {
         start,
@@ -271,88 +280,33 @@ fn serialize_mappings(tokens: &[Token], token_chunk: &TokenChunk, output: &mut S
     let mut need_comma = start != 0;
 
     for token in &tokens[start as usize..end as usize] {
-        // Max length of a single VLQ encoding is 7 bytes. Max number of calls to `encode_vlq` is 5.
-        // Also need 1 byte for each line number difference, or 1 byte if no line num difference.
-        // Reserve this amount of capacity in `rv` early, so can skip bounds checks in code below.
-        // As well as skipping the bounds checks, this also removes a function call to
-        // `alloc::raw_vec::RawVec::grow_one` for every byte that's pushed.
-        // https://godbolt.org/z/44G8jjss3
-        const MAX_TOTAL_VLQ_BYTES: usize = 5 * MAX_VLQ_BYTES;
-
         let num_line_breaks = token.get_dst_line() - prev_dst_line;
+        push_delimiter(output, num_line_breaks, need_comma);
         if num_line_breaks != 0 {
-            let required = MAX_TOTAL_VLQ_BYTES + num_line_breaks as usize;
-            if output.capacity() - output.len() < required {
-                output.reserve(required);
-            }
-            // Most mapped lines are adjacent. Avoid a bulk fill for a single semicolon.
-            // SAFETY: We have reserved sufficient capacity for `num_line_breaks` bytes.
-            unsafe {
-                if num_line_breaks == 1 {
-                    push_byte_unchecked(output, b';');
-                } else {
-                    push_bytes_unchecked(output, b';', num_line_breaks);
-                }
-            }
             prev_dst_col = 0;
             prev_dst_line += num_line_breaks;
-        } else if need_comma {
-            let required = MAX_TOTAL_VLQ_BYTES + 1;
-            if output.capacity() - output.len() < required {
-                output.reserve(required);
-            }
-            // SAFETY: We have reserved sufficient capacity for 1 byte
-            unsafe { push_byte_unchecked(output, b',') };
-        } else {
-            // First token of the first chunk: no delimiter is emitted, but the
-            // five VLQ fields below still write up to 35 bytes, and the
-            // caller's estimate can be tighter than that (~12 bytes/token), so
-            // capacity must still be ensured here.
-            if output.capacity() - output.len() < MAX_TOTAL_VLQ_BYTES {
-                output.reserve(MAX_TOTAL_VLQ_BYTES);
-            }
         }
 
         if let Some(source_id) = token.get_source_id() {
-            // The dominant segment shape in real bundler output is 4 or 5
-            // single-digit VLQ fields (small deltas). Transform all field
-            // deltas up front so that shape can be detected with one test and
-            // written with a single 8-byte store, instead of running the
-            // digit-at-a-time VLQ loop per field.
-            let v0 = vlq_value(token.get_dst_col(), prev_dst_col);
-            let v1 = vlq_value(source_id, prev_source_id);
-            let v2 = vlq_value(token.get_src_line(), prev_src_line);
-            let v3 = vlq_value(token.get_src_col(), prev_src_col);
+            let fields = [
+                vlq_value(token.get_dst_col(), prev_dst_col),
+                vlq_value(source_id, prev_source_id),
+                vlq_value(token.get_src_line(), prev_src_line),
+                vlq_value(token.get_src_col(), prev_src_col),
+            ];
             prev_dst_col = token.get_dst_col();
             prev_source_id = source_id;
             prev_src_line = token.get_src_line();
             prev_src_col = token.get_src_col();
-
-            if let Some(name_id) = token.get_name_id() {
-                let v4 = vlq_value(name_id, prev_name_id);
+            let name = token.get_name_id().map(|name_id| {
+                let name = vlq_value(name_id, prev_name_id);
                 prev_name_id = name_id;
-                if !try_push_fast_4_or_5_segment(output, [v0, v1, v2, v3, v4]) {
-                    // SAFETY: `MAX_TOTAL_VLQ_BYTES` (35) spare capacity was
-                    // ensured above — five `encode_vlq` calls need 7 bytes each.
-                    unsafe {
-                        encode_vlq(output, v0);
-                        encode_vlq(output, v1);
-                        encode_vlq(output, v2);
-                        encode_vlq(output, v3);
-                        encode_vlq(output, v4);
-                    }
-                }
-            } else if !try_push_fast_4_or_5_segment(output, [v0, v1, v2, v3]) {
-                // SAFETY: same as above, with only four fields.
-                unsafe {
-                    encode_vlq(output, v0);
-                    encode_vlq(output, v1);
-                    encode_vlq(output, v2);
-                    encode_vlq(output, v3);
-                }
-            }
+                name
+            });
+            // SAFETY: `push_delimiter` ensured `MAX_TOTAL_VLQ_BYTES` spare capacity.
+            unsafe { push_mapped_segment(output, fields, name) };
         } else {
-            // SAFETY: `MAX_TOTAL_VLQ_BYTES` spare capacity was ensured above.
+            // SAFETY: `push_delimiter` ensured `MAX_TOTAL_VLQ_BYTES` spare capacity.
             unsafe { encode_vlq(output, vlq_value(token.get_dst_col(), prev_dst_col)) };
             prev_dst_col = token.get_dst_col();
         }
@@ -366,80 +320,104 @@ fn serialize_mappings(tokens: &[Token], token_chunk: &TokenChunk, output: &mut S
 /// Both formats store a token as deltas under the same rules, so each token's deltas are
 /// written as they are, without decoding the positions.
 fn serialize_packed_mappings(mappings: &Mappings, output: &mut String) {
-    // See `serialize_mappings`.
-    const MAX_TOTAL_VLQ_BYTES: usize = 5 * MAX_VLQ_BYTES;
-
     let mut need_comma = false;
 
     for token in mappings.raw_tokens() {
         // Tokens are in generated order, so a line change moves forward.
         let num_line_breaks =
             if token.tag & TAG_LINE != 0 { token.dst_line.max(0) as u32 } else { 0 };
-        if num_line_breaks != 0 {
-            let required = MAX_TOTAL_VLQ_BYTES + num_line_breaks as usize;
-            if output.capacity() - output.len() < required {
-                output.reserve(required);
-            }
-            // Most mapped lines are adjacent. Avoid a bulk fill for a single semicolon.
-            // SAFETY: We have reserved sufficient capacity for `num_line_breaks` bytes.
-            unsafe {
-                if num_line_breaks == 1 {
-                    push_byte_unchecked(output, b';');
-                } else {
-                    push_bytes_unchecked(output, b';', num_line_breaks);
-                }
-            }
-        } else if need_comma {
-            let required = MAX_TOTAL_VLQ_BYTES + 1;
-            if output.capacity() - output.len() < required {
-                output.reserve(required);
-            }
-            // SAFETY: We have reserved sufficient capacity for 1 byte
-            unsafe { push_byte_unchecked(output, b',') };
-        } else {
-            // First token: no delimiter is emitted, but the five VLQ fields below
-            // still write up to 35 bytes, and the caller's estimate can be tighter
-            // than that, so capacity must still be ensured here.
-            if output.capacity() - output.len() < MAX_TOTAL_VLQ_BYTES {
-                output.reserve(MAX_TOTAL_VLQ_BYTES);
-            }
-        }
+        push_delimiter(output, num_line_breaks, need_comma);
 
-        let v0 = vlq_delta(token.dst_col);
+        let dst_col = vlq_delta(token.dst_col);
         if token.tag & TAG_MAPPED != 0 {
-            // See `serialize_mappings` for the single-store fast path.
-            let v1 = vlq_delta(token.source_id);
-            let v2 = vlq_delta(token.src_line);
-            let v3 = vlq_delta(token.src_col);
-
-            if token.tag & TAG_NAMED != 0 {
-                let v4 = vlq_delta(token.name_id);
-                if !try_push_fast_4_or_5_segment(output, [v0, v1, v2, v3, v4]) {
-                    // SAFETY: `MAX_TOTAL_VLQ_BYTES` (35) spare capacity was
-                    // ensured above — five `encode_vlq` calls need 7 bytes each.
-                    unsafe {
-                        encode_vlq(output, v0);
-                        encode_vlq(output, v1);
-                        encode_vlq(output, v2);
-                        encode_vlq(output, v3);
-                        encode_vlq(output, v4);
-                    }
-                }
-            } else if !try_push_fast_4_or_5_segment(output, [v0, v1, v2, v3]) {
-                // SAFETY: same as above, with only four fields.
-                unsafe {
-                    encode_vlq(output, v0);
-                    encode_vlq(output, v1);
-                    encode_vlq(output, v2);
-                    encode_vlq(output, v3);
-                }
-            }
+            let fields = [
+                dst_col,
+                vlq_delta(token.source_id),
+                vlq_delta(token.src_line),
+                vlq_delta(token.src_col),
+            ];
+            let name = (token.tag & TAG_NAMED != 0).then(|| vlq_delta(token.name_id));
+            // SAFETY: `push_delimiter` ensured `MAX_TOTAL_VLQ_BYTES` spare capacity.
+            unsafe { push_mapped_segment(output, fields, name) };
         } else {
-            // SAFETY: `MAX_TOTAL_VLQ_BYTES` spare capacity was ensured above.
-            unsafe { encode_vlq(output, v0) };
+            // SAFETY: `push_delimiter` ensured `MAX_TOTAL_VLQ_BYTES` spare capacity.
+            unsafe { encode_vlq(output, dst_col) };
         }
 
         need_comma = true;
+    }
+}
+
+/// Write the delimiter before a segment: `num_line_breaks` semicolons, or a comma after a
+/// segment on the same line, or nothing for the first segment. Then ensure
+/// `MAX_TOTAL_VLQ_BYTES` spare capacity for the segment.
+///
+/// Reserving early lets the segment skip bounds checks, and removes a call to
+/// `alloc::raw_vec::RawVec::grow_one` for every byte that's pushed.
+/// <https://godbolt.org/z/44G8jjss3>
+#[inline(always)]
+fn push_delimiter(output: &mut String, num_line_breaks: u32, need_comma: bool) {
+    if num_line_breaks != 0 {
+        let required = MAX_TOTAL_VLQ_BYTES + num_line_breaks as usize;
+        if output.capacity() - output.len() < required {
+            output.reserve(required);
+        }
+        // Most mapped lines are adjacent. Avoid a bulk fill for a single semicolon.
+        // SAFETY: We have reserved sufficient capacity for `num_line_breaks` bytes.
+        unsafe {
+            if num_line_breaks == 1 {
+                push_byte_unchecked(output, b';');
+            } else {
+                push_bytes_unchecked(output, b';', num_line_breaks);
+            }
+        }
+    } else if need_comma {
+        let required = MAX_TOTAL_VLQ_BYTES + 1;
+        if output.capacity() - output.len() < required {
+            output.reserve(required);
+        }
+        // SAFETY: We have reserved sufficient capacity for 1 byte
+        unsafe { push_byte_unchecked(output, b',') };
+    } else {
+        // First segment: no delimiter is emitted, but the segment still writes up to 35 bytes,
+        // and the caller's estimate can be tighter than that, so capacity must still be ensured.
+        if output.capacity() - output.len() < MAX_TOTAL_VLQ_BYTES {
+            output.reserve(MAX_TOTAL_VLQ_BYTES);
+        }
+    }
+}
+
+/// Write a mapped segment: the generated column, source, original line and original column
+/// in `fields`, and the name when there is one, as VLQ integers.
+///
+/// The dominant segment shape in real bundler output is 4 or 5 single-digit VLQ fields (small
+/// deltas), which is detected with one test and written with a single 8-byte store, instead of
+/// running the digit-at-a-time VLQ loop per field.
+///
+/// # SAFETY
+/// `output` must have `MAX_TOTAL_VLQ_BYTES` spare capacity.
+#[inline(always)]
+unsafe fn push_mapped_segment(output: &mut String, fields: [u64; 4], name: Option<u64>) {
+    let [v0, v1, v2, v3] = fields;
+    if let Some(v4) = name {
+        if !try_push_fast_4_or_5_segment(output, [v0, v1, v2, v3, v4]) {
+            // SAFETY: five `encode_vlq` calls need 7 bytes each, which the caller provides.
+            unsafe {
+                encode_vlq(output, v0);
+                encode_vlq(output, v1);
+                encode_vlq(output, v2);
+                encode_vlq(output, v3);
+                encode_vlq(output, v4);
+            }
+        }
+    } else if !try_push_fast_4_or_5_segment(output, fields) {
+        // SAFETY: same as above, with only four fields.
+        unsafe {
+            encode_vlq(output, v0);
+            encode_vlq(output, v1);
+            encode_vlq(output, v2);
+            encode_vlq(output, v3);
+        }
     }
 }
 

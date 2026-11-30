@@ -4,11 +4,11 @@ use std::borrow::Cow;
 
 use crate::{
     Mappings, MappingsIter, ScopeDecodeMode, ScopeInfo, SourceMap,
-    concat_sourcemap_builder::{ScopeInput, join_scope_inputs},
+    concat_sourcemap_builder::ConcatStrings,
     decode::{JSONSourceMap, decode_packed, decode_packed_from_string},
-    encode::{encode_packed, encode_packed_to_string},
+    encode::{data_url, encode_packed, encode_packed_to_string},
     error::Result,
-    scopes::Offsets,
+    mappings::MAX_TOKEN_BYTES,
     token::Token,
 };
 
@@ -118,8 +118,7 @@ impl<'a> PackedSourceMap<'a> {
 
     /// Serialize to a `data:` URL, like [`SourceMap::to_data_url`].
     pub fn to_data_url(&self) -> String {
-        let base_64_str = base64_simd::STANDARD.encode_to_string(self.to_json_string().as_bytes());
-        format!("data:application/json;charset=utf-8;base64,{base_64_str}")
+        data_url(&self.to_json_string())
     }
 
     /// Detach from borrowed input, like [`SourceMap::into_owned`].
@@ -332,15 +331,8 @@ impl<'a> From<PackedSourceMap<'a>> for SourceMap<'a> {
 /// [`with_scopes`](Self::with_scopes).
 #[derive(Debug, Default)]
 pub struct PackedConcatSourceMapBuilder<'a> {
-    names: Vec<Cow<'a, str>>,
-    sources: Vec<Option<Cow<'a, str>>>,
-    source_contents: Vec<Option<Cow<'a, str>>>,
+    strings: ConcatStrings<'a>,
     mappings: Mappings,
-    /// Whether the result includes the input maps' scope information.
-    scopes_enabled: bool,
-    /// Scope information of the input maps that have any, see
-    /// [`ConcatSourceMapBuilder`](crate::ConcatSourceMapBuilder).
-    scope_inputs: Vec<ScopeInput<'a>>,
 }
 
 impl<'a> PackedConcatSourceMapBuilder<'a> {
@@ -348,14 +340,12 @@ impl<'a> PackedConcatSourceMapBuilder<'a> {
     /// `mappings_byte_len` bytes of mappings: the sum of [`Mappings::byte_len`] of the maps to
     /// add.
     pub fn with_capacity(names_len: usize, sources_len: usize, mappings_byte_len: usize) -> Self {
+        // The first tokens of each map may be written again, a few bytes longer, and
+        // `Mappings::append` reserves room for two of them past the end.
+        let headroom = mappings_byte_len / 16 + 2 * MAX_TOKEN_BYTES;
         Self {
-            names: Vec::with_capacity(names_len),
-            sources: Vec::with_capacity(sources_len),
-            source_contents: Vec::with_capacity(sources_len),
-            // A token at the start of each map may be written again, a few bytes longer.
-            mappings: Mappings::with_byte_capacity(mappings_byte_len + mappings_byte_len / 64),
-            scopes_enabled: false,
-            scope_inputs: Vec::new(),
+            strings: ConcatStrings::with_capacity(names_len, sources_len),
+            mappings: Mappings::with_byte_capacity(mappings_byte_len + headroom),
         }
     }
 
@@ -363,7 +353,7 @@ impl<'a> PackedConcatSourceMapBuilder<'a> {
     /// See [`ConcatSourceMapBuilder::with_scopes`](crate::ConcatSourceMapBuilder::with_scopes).
     #[must_use]
     pub fn with_scopes(mut self, enabled: bool) -> Self {
-        self.scopes_enabled = enabled;
+        self.strings.scopes_enabled = enabled;
         self
     }
 
@@ -375,8 +365,7 @@ impl<'a> PackedConcatSourceMapBuilder<'a> {
             (
                 names + map.strings.names.len(),
                 sources + map.strings.sources.len(),
-                // The first token of each map may be written again, a few bytes longer.
-                bytes + map.mappings.byte_len() + 16,
+                bytes + map.mappings.byte_len(),
             )
         })
     }
@@ -408,74 +397,19 @@ impl<'a> PackedConcatSourceMapBuilder<'a> {
 
     /// Add a map whose generated code starts at line `line_offset`, borrowing its strings.
     pub fn add_sourcemap(&mut self, sourcemap: &'a PackedSourceMap<'_>, line_offset: u32) {
-        let source_offset = self.sources.len() as u32;
-        let name_offset = self.names.len() as u32;
-
-        let strings = &sourcemap.strings;
-        self.sources.extend(strings.get_sources().map(|source| source.map(Cow::Borrowed)));
-        self.source_contents
-            .extend(strings.get_source_contents().map(|content| content.map(Cow::Borrowed)));
-        self.pad_source_contents();
-        self.names.extend(strings.get_names().map(Cow::Borrowed));
-
-        if let Some(input) = ScopeInput::borrowed(
-            strings,
-            Offsets { line: line_offset, source: source_offset, name: name_offset },
-        ) {
-            self.scope_inputs.push(input);
-        }
-        self.mappings.append(&sourcemap.mappings, line_offset, source_offset, name_offset);
+        let offsets = self.strings.add_borrowed(&sourcemap.strings, line_offset);
+        self.mappings.append(&sourcemap.mappings, offsets.line, offsets.source, offsets.name);
     }
 
     /// Add a map whose generated code starts at line `line_offset`, moving its strings in.
     pub fn add_sourcemap_owned(&mut self, sourcemap: PackedSourceMap<'a>, line_offset: u32) {
-        let source_offset = self.sources.len() as u32;
-        let name_offset = self.names.len() as u32;
-
-        let PackedSourceMap { strings, mappings } = sourcemap;
-        let parts = strings.into_parts();
-        let (names_len, sources_len) = (parts.names.len(), parts.sources.len());
-        self.sources.extend(parts.sources);
-        self.source_contents.extend(parts.source_contents);
-        self.pad_source_contents();
-        self.names.extend(parts.names);
-
-        if let Some(input) = ScopeInput::new(
-            parts.scopes,
-            parts.ranges,
-            names_len,
-            sources_len,
-            Offsets { line: line_offset, source: source_offset, name: name_offset },
-        ) {
-            self.scope_inputs.push(input);
-        }
-        self.mappings.append(&mappings, line_offset, source_offset, name_offset);
-    }
-
-    /// Contents are indexed by source id, and a map may have fewer contents than sources.
-    /// Pad with `None` so that the contents of the next map line up with its sources.
-    fn pad_source_contents(&mut self) {
-        self.source_contents.resize(self.sources.len(), None);
+        let offsets = self.strings.add_owned(sourcemap.strings.into_parts(), line_offset);
+        self.mappings.append(&sourcemap.mappings, offsets.line, offsets.source, offsets.name);
     }
 
     /// Finish, moving the names, sources and contents into a [`PackedSourceMap`].
     pub fn into_sourcemap(mut self) -> PackedSourceMap<'a> {
-        let (scopes, ranges) = if self.scopes_enabled {
-            join_scope_inputs(self.scope_inputs, self.sources.len())
-        } else {
-            (None, None)
-        };
-        self.mappings.shrink_to_fit();
-        let mut map = PackedSourceMap::new(
-            None,
-            self.names,
-            None,
-            self.sources,
-            self.source_contents,
-            self.mappings,
-        );
-        map.strings.scopes = scopes;
-        map.strings.ranges = ranges;
-        map
+        self.mappings.release_spare();
+        PackedSourceMap::from_raw(self.strings.into_sourcemap(Box::default(), None), self.mappings)
     }
 }

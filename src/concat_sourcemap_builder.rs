@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use crate::{
-    ScopeDecodeMode, SourceMap, Token,
+    ScopeDecodeMode, SourceMap, SourceMapParts, Token,
     scopes::{Offsets, decode_scope_info, encode_scope_info},
     token::TokenChunk,
 };
@@ -28,24 +28,135 @@ use crate::{
 /// [`with_scopes`](Self::with_scopes).
 #[derive(Debug, Default)]
 pub struct ConcatSourceMapBuilder<'a> {
-    pub(crate) names: Vec<Cow<'a, str>>,
-    pub(crate) sources: Vec<Option<Cow<'a, str>>>,
-    pub(crate) source_contents: Vec<Option<Cow<'a, str>>>,
+    pub(crate) strings: ConcatStrings<'a>,
     pub(crate) tokens: Vec<Token>,
     /// Token ranges and their initial VLQ state for encoding each concatenated map.
     pub(crate) token_chunks: Vec<TokenChunk>,
     pub(crate) token_chunk_prev_source: (u32, u32, u32),
     pub(crate) token_chunk_prev_name_id: u32,
+}
+
+/// What a concat builder joins besides the mappings: names, sources, contents and scope
+/// information. Shared by [`ConcatSourceMapBuilder`] and
+/// [`PackedConcatSourceMapBuilder`](crate::PackedConcatSourceMapBuilder), which differ only in
+/// how they join the mappings.
+#[derive(Debug, Default)]
+pub(crate) struct ConcatStrings<'a> {
+    names: Vec<Cow<'a, str>>,
+    sources: Vec<Option<Cow<'a, str>>>,
+    source_contents: Vec<Option<Cow<'a, str>>>,
     /// Whether the result includes the input maps' scope information.
     pub(crate) scopes_enabled: bool,
     /// Scope information of the input maps that have any, joined by `into_sourcemap` when
     /// enabled. Kept encoded so that nothing is decoded when disabled.
-    pub(crate) scope_inputs: Vec<ScopeInput<'a>>,
+    scope_inputs: Vec<ScopeInput<'a>>,
+}
+
+impl<'a> ConcatStrings<'a> {
+    pub(crate) fn with_capacity(names_len: usize, sources_len: usize) -> Self {
+        Self {
+            names: Vec::with_capacity(names_len),
+            sources: Vec::with_capacity(sources_len),
+            source_contents: Vec::with_capacity(sources_len),
+            scopes_enabled: false,
+            scope_inputs: Vec::new(),
+        }
+    }
+
+    /// Add the strings of `sourcemap`, borrowed, for generated code that starts at line
+    /// `line_offset`. Returns the offsets for the ids of its tokens.
+    ///
+    /// Inlined into `add_sourcemap`: as a call, `concat/from_sourcemaps` took 50% longer.
+    #[inline(always)]
+    pub(crate) fn add_borrowed(
+        &mut self,
+        sourcemap: &'a SourceMap<'_>,
+        line_offset: u32,
+    ) -> Offsets {
+        let offsets = self.offsets(line_offset);
+        // Borrow strings directly from the input map — no allocations. The output `SourceMap`'s
+        // lifetime is tied to `'a`, so the borrow checker enforces that input maps outlive it.
+        self.sources.extend(sourcemap.get_sources().map(|source| source.map(Cow::Borrowed)));
+        self.source_contents
+            .extend(sourcemap.get_source_contents().map(|content| content.map(Cow::Borrowed)));
+        self.pad_source_contents();
+        self.names.extend(sourcemap.get_names().map(Cow::Borrowed));
+
+        if let Some(input) = ScopeInput::borrowed(sourcemap, offsets) {
+            self.scope_inputs.push(input);
+        }
+        offsets
+    }
+
+    /// Like [`add_borrowed`](Self::add_borrowed), moving the strings of `parts` in. The tokens
+    /// of `parts` are ignored.
+    #[inline(always)]
+    pub(crate) fn add_owned(&mut self, parts: SourceMapParts<'a>, line_offset: u32) -> Offsets {
+        let offsets = self.offsets(line_offset);
+        let (names_len, sources_len) = (parts.names.len(), parts.sources.len());
+
+        // Move the owned entries in — no string bytes are copied.
+        self.sources.extend(parts.sources);
+        self.source_contents.extend(parts.source_contents);
+        self.pad_source_contents();
+        self.names.extend(parts.names);
+
+        if let Some(input) =
+            ScopeInput::new(parts.scopes, parts.ranges, names_len, sources_len, offsets)
+        {
+            self.scope_inputs.push(input);
+        }
+        offsets
+    }
+
+    /// The offsets for the ids of the next map, whose generated code starts at `line_offset`.
+    fn offsets(&self, line_offset: u32) -> Offsets {
+        Offsets {
+            line: line_offset,
+            source: self.sources.len() as u32,
+            name: self.names.len() as u32,
+        }
+    }
+
+    /// Pad `source_contents` with `None` so it stays index-aligned with `sources`. An input map's
+    /// `sourcesContent` may be absent or shorter than its `sources` (it is not normalized on
+    /// decode), and contents are indexed by source id — without this, a later map's content would
+    /// shift onto an earlier map's source. A no-op when the map's contents already cover its
+    /// sources (the common case), so it costs nothing there.
+    fn pad_source_contents(&mut self) {
+        self.source_contents.resize(self.sources.len(), None);
+    }
+
+    /// Finish, moving the accumulated names/sources/contents straight into a [`SourceMap<'a>`]
+    /// with `tokens` (zero copy — the `Cow` vectors are moved, not rebuilt).
+    pub(crate) fn into_sourcemap(
+        self,
+        tokens: Box<[Token]>,
+        token_chunks: Option<Vec<TokenChunk>>,
+    ) -> SourceMap<'a> {
+        let (scopes, ranges) = if self.scopes_enabled {
+            join_scope_inputs(self.scope_inputs, self.sources.len())
+        } else {
+            (None, None)
+        };
+        let mut sourcemap = SourceMap::new(
+            None,
+            self.names,
+            None,
+            self.sources,
+            self.source_contents,
+            tokens,
+            token_chunks,
+        );
+        sourcemap.scopes = scopes;
+        sourcemap.ranges = ranges;
+        sourcemap
+    }
 }
 
 /// One input map's encoded scope information, with the offsets it was added at.
 #[derive(Debug)]
-pub(crate) struct ScopeInput<'a> {
+struct ScopeInput<'a> {
     scopes: Option<Vec<Option<Cow<'a, str>>>>,
     ranges: Option<Vec<Cow<'a, str>>>,
     names_len: usize,
@@ -56,7 +167,7 @@ pub(crate) struct ScopeInput<'a> {
 impl<'a> ScopeInput<'a> {
     /// The scope information of a map with `names_len` names and `sources_len` sources, added at
     /// `offsets`, or `None` when it has none.
-    pub(crate) fn new(
+    fn new(
         scopes: Option<Vec<Option<Cow<'a, str>>>>,
         ranges: Option<Vec<Cow<'a, str>>>,
         names_len: usize,
@@ -73,7 +184,7 @@ impl<'a> ScopeInput<'a> {
     }
 
     /// Like [`new`](Self::new), borrowing the scope information of `sourcemap`.
-    pub(crate) fn borrowed(sourcemap: &'a SourceMap<'_>, offsets: Offsets) -> Option<Self> {
+    fn borrowed(sourcemap: &'a SourceMap<'_>, offsets: Offsets) -> Option<Self> {
         Self::new(
             sourcemap.scopes.as_ref().map(|scopes| {
                 scopes.iter().map(|scope| scope.as_deref().map(Cow::Borrowed)).collect()
@@ -136,15 +247,11 @@ impl<'a> ConcatSourceMapBuilder<'a> {
         token_chunks_len: usize,
     ) -> Self {
         Self {
-            names: Vec::with_capacity(names_len),
-            sources: Vec::with_capacity(sources_len),
-            source_contents: Vec::with_capacity(sources_len),
+            strings: ConcatStrings::with_capacity(names_len, sources_len),
             tokens: Vec::with_capacity(tokens_len),
             token_chunks: Vec::with_capacity(token_chunks_len),
             token_chunk_prev_source: (0, 0, 0),
             token_chunk_prev_name_id: 0,
-            scopes_enabled: false,
-            scope_inputs: Vec::new(),
         }
     }
 
@@ -175,7 +282,7 @@ impl<'a> ConcatSourceMapBuilder<'a> {
     /// ```
     #[must_use]
     pub fn with_scopes(mut self, enabled: bool) -> Self {
-        self.scopes_enabled = enabled;
+        self.strings.scopes_enabled = enabled;
         self
     }
 
@@ -186,15 +293,6 @@ impl<'a> ConcatSourceMapBuilder<'a> {
         maps.fold((0, 0, 0), |(names, sources, tokens), map| {
             (names + map.names.len(), sources + map.sources.len(), tokens + map.tokens.len())
         })
-    }
-
-    /// Pad `source_contents` with `None` so it stays index-aligned with `sources`. An input map's
-    /// `sourcesContent` may be absent or shorter than its `sources` (it is not normalized on
-    /// decode), and contents are indexed by source id — without this, a later map's content would
-    /// shift onto an earlier map's source. A no-op when the map's contents already cover its
-    /// sources (the common case), so it costs nothing there.
-    fn pad_source_contents(&mut self) {
-        self.source_contents.resize(self.sources.len(), None);
     }
 
     /// Create new `ConcatSourceMapBuilder` from an array of `SourceMap`s and line offsets.
@@ -261,24 +359,8 @@ impl<'a> ConcatSourceMapBuilder<'a> {
     /// outlive it. Use [`add_sourcemap_owned`](Self::add_sourcemap_owned) when you own the map and
     /// want to move its strings in instead.
     pub fn add_sourcemap(&mut self, sourcemap: &'a SourceMap<'_>, line_offset: u32) {
-        let source_offset = self.sources.len() as u32;
-        let name_offset = self.names.len() as u32;
-
-        // Borrow strings directly from the input map — no allocations. The output `SourceMap`'s
-        // lifetime is tied to `'a`, so the borrow checker enforces that input maps outlive it.
-        self.sources.extend(sourcemap.get_sources().map(|source| source.map(Cow::Borrowed)));
-        self.source_contents
-            .extend(sourcemap.get_source_contents().map(|content| content.map(Cow::Borrowed)));
-        self.pad_source_contents();
-        self.names.extend(sourcemap.get_names().map(Cow::Borrowed));
-
-        if let Some(input) = ScopeInput::borrowed(
-            sourcemap,
-            Offsets { line: line_offset, source: source_offset, name: name_offset },
-        ) {
-            self.scope_inputs.push(input);
-        }
-        self.add_tokens(&sourcemap.tokens, line_offset, source_offset, name_offset);
+        let offsets = self.strings.add_borrowed(sourcemap, line_offset);
+        self.add_tokens(&sourcemap.tokens, offsets);
     }
 
     /// Add an **owned** `SourceMap` to the concatenation, **moving** its strings in (no copy),
@@ -290,41 +372,18 @@ impl<'a> ConcatSourceMapBuilder<'a> {
     /// [`into_sourcemap`](Self::into_sourcemap), which then moves the entries straight into the
     /// result (and, for `'static` inputs, returns a `'static` map without any copy).
     pub fn add_sourcemap_owned(&mut self, sourcemap: SourceMap<'a>, line_offset: u32) {
-        let source_offset = self.sources.len() as u32;
-        let name_offset = self.names.len() as u32;
-
-        let parts = sourcemap.into_parts();
-        let (names_len, sources_len) = (parts.names.len(), parts.sources.len());
-
-        // Move the owned entries in — no string bytes are copied.
-        self.sources.extend(parts.sources);
-        self.source_contents.extend(parts.source_contents);
-        self.pad_source_contents();
-        self.names.extend(parts.names);
-
-        if let Some(input) = ScopeInput::new(
-            parts.scopes,
-            parts.ranges,
-            names_len,
-            sources_len,
-            Offsets { line: line_offset, source: source_offset, name: name_offset },
-        ) {
-            self.scope_inputs.push(input);
-        }
-        self.add_tokens(&parts.tokens, line_offset, source_offset, name_offset);
+        let mut parts = sourcemap.into_parts();
+        let tokens = std::mem::take(&mut parts.tokens);
+        let offsets = self.strings.add_owned(parts, line_offset);
+        self.add_tokens(&tokens, offsets);
     }
 
     /// Append `tokens` to `self.tokens`, translated by `line_offset` / `source_offset` /
     /// `name_offset` so they resolve against the combined `sources` / `names` arrays, and record
     /// the matching [`TokenChunk`]. Shared by `add_sourcemap` (borrowed) and `add_sourcemap_owned`
     /// (owned) — only how the strings get in differs.
-    fn add_tokens(
-        &mut self,
-        tokens: &[Token],
-        line_offset: u32,
-        source_offset: u32,
-        name_offset: u32,
-    ) {
+    fn add_tokens(&mut self, tokens: &[Token], offsets: Offsets) {
+        let Offsets { line: line_offset, source: source_offset, name: name_offset } = offsets;
         let start = self.tokens.len();
         // The chunk header records the VLQ baseline as it stood *before* this chunk.
         let (chunk_prev_source_id, chunk_prev_src_line, chunk_prev_src_col) =
@@ -396,23 +455,7 @@ impl<'a> ConcatSourceMapBuilder<'a> {
     /// Finish, moving the accumulated names/sources/contents straight into a [`SourceMap<'a>`]
     /// (zero copy — the `Cow` vectors are moved, not rebuilt).
     pub fn into_sourcemap(self) -> SourceMap<'a> {
-        let (scopes, ranges) = if self.scopes_enabled {
-            join_scope_inputs(self.scope_inputs, self.sources.len())
-        } else {
-            (None, None)
-        };
-        let mut sourcemap = SourceMap::new(
-            None,
-            self.names,
-            None,
-            self.sources,
-            self.source_contents,
-            self.tokens.into_boxed_slice(),
-            Some(self.token_chunks),
-        );
-        sourcemap.scopes = scopes;
-        sourcemap.ranges = ranges;
-        sourcemap
+        self.strings.into_sourcemap(self.tokens.into_boxed_slice(), Some(self.token_chunks))
     }
 
     /// Same as [`Self::into_sourcemap`], but detaches to a `'static` [`crate::OwnedSourceMap`].
@@ -427,7 +470,7 @@ impl<'a> ConcatSourceMapBuilder<'a> {
 /// Join the scope information of the input maps, with `null` entries for the sources of maps
 /// without any, so `scopes` stays index-aligned with the `sources_len` combined sources.
 #[expect(clippy::type_complexity)]
-pub(crate) fn join_scope_inputs(
+fn join_scope_inputs(
     inputs: Vec<ScopeInput<'_>>,
     sources_len: usize,
 ) -> (Option<Vec<Option<Cow<'_, str>>>>, Option<Vec<Cow<'_, str>>>) {

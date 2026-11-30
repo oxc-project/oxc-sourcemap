@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use crate::{
     LookupCursor, ScopeDecodeMode, ScopeInfo, SourceViewToken,
     decode::{JSONSourceMap, decode, decode_from_string},
-    encode::{encode, encode_to_string},
+    encode::{data_url, encode, encode_to_string},
     error::{Error, Result},
     scopes::{Offsets, decode_scope_info, encode_scope_info},
     token::{Token, TokenChunk},
@@ -98,8 +98,7 @@ impl<'a> SourceMap<'a> {
 
     /// Convert `SourceMap` to vlq sourcemap data url.
     pub fn to_data_url(&self) -> String {
-        let base_64_str = base64_simd::STANDARD.encode_to_string(self.to_json_string().as_bytes());
-        format!("data:application/json;charset=utf-8;base64,{base_64_str}")
+        data_url(&self.to_json_string())
     }
 
     /// Detach this `SourceMap` from its input buffer by allocating owned
