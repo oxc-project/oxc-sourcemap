@@ -34,6 +34,7 @@ pub struct SourceMap {
     #[napi(js_name = "ignoreList")]
     pub ignore_list: Option<Vec<u32>>,
     /// Encoded original scopes, one entry per source (ECMA-426 Scopes proposal).
+    #[napi(ts_type = "Array<string | null>")]
     pub scopes: Option<Vec<Option<String>>>,
     /// Encoded generated ranges, one entry per segment (ECMA-426 Scopes proposal).
     pub ranges: Option<Vec<String>>,

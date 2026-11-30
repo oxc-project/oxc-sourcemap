@@ -43,6 +43,7 @@ pub struct JSONSourceMap {
     ///
     /// JSON input that is not a list (such as the single-string encoding of earlier drafts of
     /// the proposal) is ignored.
+    #[cfg_attr(feature = "napi", napi(ts_type = "Array<string | null>"))]
     pub scopes: Option<Vec<Option<String>>>,
     /// Encoded generated ranges, as a list of segments. See [`SourceMap::decode_scope_info`].
     ///
