@@ -123,7 +123,11 @@ impl<'a> ConcatSourceMapBuilder<'a> {
     /// malformed scopes contributes none. When disabled, the result has no `scopes` or `ranges`
     /// and nothing is decoded.
     ///
-    /// It applies to all input maps, including those added before the call.
+    /// It applies to all input maps, including those added before the call. For that, the builder
+    /// keeps each input map's encoded scope information until
+    /// [`into_sourcemap`](Self::into_sourcemap), also when disabled. Borrowed strings are not
+    /// copied, but the scope strings of maps moved in with
+    /// [`add_sourcemap_owned`](Self::add_sourcemap_owned) stay in memory until then.
     ///
     /// # Example
     /// ```
