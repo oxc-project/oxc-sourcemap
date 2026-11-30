@@ -1,3 +1,7 @@
+use napi::{
+    JsValue, Status, ValueType,
+    bindgen_prelude::{FromNapiValue, Object, Unknown, ValidateNapiValue, sys},
+};
 use napi_derive::napi;
 
 // Source map output using the standard ignoreList field.
@@ -17,7 +21,7 @@ use napi_derive::napi;
 //  ranges?: string[];
 // }
 // ```
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct SourceMap {
     pub file: Option<String>,
     pub mappings: String,
@@ -33,6 +37,79 @@ pub struct SourceMap {
     pub scopes: Option<Vec<Option<String>>>,
     /// Encoded generated ranges, one entry per segment (ECMA-426 Scopes proposal).
     pub ranges: Option<Vec<String>>,
+}
+
+/// Written by hand so that `scopes` and `ranges` of an unexpected shape are ignored, as
+/// [`crate::SourceMap::from_json_string`] does, instead of failing the whole source map. For
+/// example, webpack emits `scopes` as a single string, following an earlier draft. The other
+/// fields are read as the derived implementation would.
+impl FromNapiValue for SourceMap {
+    unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> napi::Result<Self> {
+        // SAFETY: the caller guarantees that `env` and `value` are valid.
+        let object = unsafe { Object::from_napi_value(env, value) }?;
+        Ok(Self {
+            file: field(&object, "file")?,
+            mappings: required_field(&object, "mappings")?,
+            names: required_field(&object, "names")?,
+            source_root: field(&object, "sourceRoot")?,
+            sources: required_field(&object, "sources")?,
+            sources_content: field(&object, "sourcesContent")?,
+            version: required_field(&object, "version")?,
+            ignore_list: field(&object, "ignoreList")?,
+            scopes: field(&object, "scopes")?.map(lenient_scopes).transpose()?.flatten(),
+            ranges: field(&object, "ranges")?.map(lenient_ranges).transpose()?.flatten(),
+        })
+    }
+}
+
+impl ValidateNapiValue for SourceMap {}
+
+/// Read an optional field: `undefined` is `None`, any other value must convert to `T`.
+fn field<T: FromNapiValue>(object: &Object<'_>, name: &str) -> napi::Result<Option<T>> {
+    object.get(name).map_err(|mut error| {
+        error.reason = format!("{} on SourceMap.{name}", error.reason);
+        error
+    })
+}
+
+fn required_field<T: FromNapiValue>(object: &Object<'_>, name: &str) -> napi::Result<T> {
+    field(object, name)?
+        .ok_or_else(|| napi::Error::new(Status::InvalidArg, format!("Missing field `{name}`")))
+}
+
+/// A list of strings or nulls, where an entry of any other type is `None`. A value of any other
+/// shape is ignored.
+fn lenient_scopes(value: Unknown<'_>) -> napi::Result<Option<Vec<Option<String>>>> {
+    let Some(entries) = array_entries(value)? else { return Ok(None) };
+    entries.into_iter().map(lenient_string).collect::<napi::Result<_>>().map(Some)
+}
+
+/// A list of strings, where an entry of any other type is an empty string. A single string, as
+/// in earlier drafts, is one segment. A value of any other shape is ignored.
+fn lenient_ranges(value: Unknown<'_>) -> napi::Result<Option<Vec<String>>> {
+    if let Some(segment) = lenient_string(value)? {
+        return Ok(Some(vec![segment]));
+    }
+    let Some(entries) = array_entries(value)? else { return Ok(None) };
+    entries
+        .into_iter()
+        .map(|entry| lenient_string(entry).map(Option::unwrap_or_default))
+        .collect::<napi::Result<_>>()
+        .map(Some)
+}
+
+fn array_entries(value: Unknown<'_>) -> napi::Result<Option<Vec<Unknown<'_>>>> {
+    if !value.is_array()? {
+        return Ok(None);
+    }
+    Vec::from_unknown(value).map(Some)
+}
+
+fn lenient_string(value: Unknown<'_>) -> napi::Result<Option<String>> {
+    if value.get_type()? != ValueType::String {
+        return Ok(None);
+    }
+    String::from_unknown(value).map(Some)
 }
 
 impl From<crate::SourceMap<'_>> for SourceMap {
