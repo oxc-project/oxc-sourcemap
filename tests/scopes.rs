@@ -1,7 +1,10 @@
 use std::borrow::Cow;
 
-use super::*;
-use crate::{ConcatSourceMapBuilder, Error, SourceMap, SourceMapBuilder, Token};
+use oxc_sourcemap::{
+    Binding, ConcatSourceMapBuilder, Error, GeneratedRange, JSONSourceMap, OriginalPosition,
+    OriginalScope, Position, ScopeDecodeMode, ScopeInfo, ScopeRef, SourceMap, SourceMapBuilder,
+    StackFrameType, Token,
+};
 
 const fn p(line: u32, column: u32) -> Position {
     Position::new(line, column)
@@ -21,6 +24,19 @@ fn map_with(names: &[&'static str], sources: &[&'static str]) -> SourceMap<'stat
         vec![].into_boxed_slice(),
         None,
     )
+}
+
+/// `map` with its encoded scope information replaced by a single `scopes` entry and a single
+/// `ranges` segment. Nothing is validated, unlike with `SourceMap::set_scope_info`.
+fn with_encoded(
+    map: SourceMap<'static>,
+    scopes: Option<&'static str>,
+    ranges: Option<&'static str>,
+) -> SourceMap<'static> {
+    let mut parts = map.into_parts();
+    parts.scopes = scopes.map(|scopes| vec![Some(Cow::Borrowed(scopes))]);
+    parts.ranges = ranges.map(|ranges| vec![Cow::Borrowed(ranges)]);
+    SourceMap::from_parts(parts)
 }
 
 fn json_map(names: &str, sources: &str, scope_fields: &str) -> String {
@@ -698,8 +714,9 @@ fn nesting_depth_limit() {
     assert!(decode_lax(&json).unwrap().ranges.is_empty());
 
     // Concatenation drops a map nested too deeply instead of overflowing the stack.
-    let mut deep = map_with(&[], &["deep.js"]);
+    let mut deep = map_with(&[], &["deep.js"]).into_parts();
     deep.scopes = Some(vec![Some(Cow::Owned(nested("BAAA", "CAA", 100_000)))]);
+    let deep = SourceMap::from_parts(deep);
     let plain = map_with(&[], &["plain.js"]);
     let concat = ConcatSourceMapBuilder::from_sourcemaps(&[(&plain, 0), (&deep, 1)])
         .with_scopes(true)
@@ -772,7 +789,7 @@ fn json_fields_are_lenient() {
         assert_eq!(sm.get_encoded_scopes().map(Iterator::collect), scopes, "{fields}");
         assert_eq!(sm.get_encoded_ranges().map(Iterator::collect), ranges, "{fields}");
 
-        let owned: crate::JSONSourceMap = serde_json::from_str(&json).unwrap();
+        let owned: JSONSourceMap = serde_json::from_str(&json).unwrap();
         assert_eq!(
             owned.scopes,
             scopes.as_ref().map(|s| s.iter().map(|s| s.map(str::to_owned)).collect()),
@@ -789,12 +806,12 @@ fn json_fields_are_lenient() {
 #[test]
 fn unescaped_fields_are_borrowed() {
     let json = json_map(r#"[]"#, r#"["a.js"]"#, r#","scopes":["BAAA,CAA"],"ranges":["EAA,FA"]"#);
-    let sm = SourceMap::from_json_string(&json).unwrap();
-    assert!(matches!(sm.scopes.as_deref(), Some([Some(Cow::Borrowed(_))])));
-    assert!(matches!(sm.ranges.as_deref(), Some([Cow::Borrowed(_)])));
+    let parts = SourceMap::from_json_string(&json).unwrap().into_parts();
+    assert!(matches!(parts.scopes.as_deref(), Some([Some(Cow::Borrowed(_))])));
+    assert!(matches!(parts.ranges.as_deref(), Some([Cow::Borrowed(_)])));
 
     // Detaching keeps the fields.
-    let owned = sm.into_owned();
+    let owned = SourceMap::from_parts(parts).into_owned();
     assert_eq!(owned.get_encoded_scopes().unwrap().collect::<Vec<_>>(), [Some("BAAA,CAA")]);
     let parts = owned.into_parts();
     assert_eq!(parts.ranges.as_deref(), Some(&[Cow::Borrowed("EAA,FA")][..]));
@@ -1114,11 +1131,8 @@ fn concat_without_scope_info() {
 
     // Sources of maps before the first one with scope information get `null` entries, and
     // malformed scope information of a shifted map is dropped.
-    let mut with_scopes = map_with(&[], &["c.js"]);
-    with_scopes.scopes = Some(vec![Some(Cow::Borrowed("BAAA,CAK"))]);
-    let mut malformed = map_with(&[], &["d.js", "e.js"]);
-    malformed.scopes = Some(vec![Some(Cow::Borrowed("BAAA"))]);
-    malformed.ranges = Some(vec![Cow::Borrowed("EAA")]);
+    let with_scopes = with_encoded(map_with(&[], &["c.js"]), Some("BAAA,CAK"), None);
+    let malformed = with_encoded(map_with(&[], &["d.js", "e.js"]), Some("BAAA"), Some("EAA"));
     let concat =
         ConcatSourceMapBuilder::from_sourcemaps(&[(&a, 0), (&with_scopes, 1), (&malformed, 2)])
             .with_scopes(true)
@@ -1132,12 +1146,8 @@ fn concat_without_scope_info() {
     // The first map is checked like the others: its truncated ranges are dropped, rather than
     // making consumers discard the ranges of every map, and its scopes are kept. Vendor extension
     // items are not kept.
-    let mut truncated = map_with(&[], &["f.js"]);
-    truncated.scopes = Some(vec![Some(Cow::Borrowed("VAA,BAAA,CAK"))]);
-    truncated.ranges = Some(vec![Cow::Borrowed("E")]);
-    let mut valid = map_with(&[], &["g.js"]);
-    valid.scopes = Some(vec![Some(Cow::Borrowed("VAA,BAAA,CAK"))]);
-    valid.ranges = Some(vec![Cow::Borrowed("ECAAA,FK")]);
+    let truncated = with_encoded(map_with(&[], &["f.js"]), Some("VAA,BAAA,CAK"), Some("E"));
+    let valid = with_encoded(map_with(&[], &["g.js"]), Some("VAA,BAAA,CAK"), Some("ECAAA,FK"));
     let concat = ConcatSourceMapBuilder::from_sourcemaps(&[(&truncated, 0), (&valid, 1)])
         .with_scopes(true)
         .into_sourcemap();
@@ -1148,8 +1158,7 @@ fn concat_without_scope_info() {
     assert_eq!(concat.get_encoded_ranges().unwrap().collect::<Vec<_>>(), ["EDBACA,FK"]);
 
     // A map with only ranges does not gain a `scopes` field.
-    let mut ranges_only = map_with(&[], &["h.js"]);
-    ranges_only.ranges = Some(vec![Cow::Borrowed("EAA,FA")]);
+    let ranges_only = with_encoded(map_with(&[], &["h.js"]), None, Some("EAA,FA"));
     let concat = ConcatSourceMapBuilder::from_sourcemaps(&[(&ranges_only, 0)])
         .with_scopes(true)
         .into_sourcemap();
@@ -1158,9 +1167,7 @@ fn concat_without_scope_info() {
 
     // Ranges that decode but cannot be encoded again, here a call site on a range without a
     // definition, are dropped, while the map's original scopes are kept.
-    let mut unencodable = map_with(&[], &["i.js"]);
-    unencodable.scopes = Some(vec![Some(Cow::Borrowed("BAAA,CAK"))]);
-    unencodable.ranges = Some(vec![Cow::Borrowed("EAA,IAAA,FK")]);
+    let unencodable = with_encoded(map_with(&[], &["i.js"]), Some("BAAA,CAK"), Some("EAA,IAAA,FK"));
     assert!(unencodable.decode_scope_info(ScopeDecodeMode::Strict).is_ok());
     let concat = ConcatSourceMapBuilder::from_sourcemaps(&[(&a, 0), (&unencodable, 1)])
         .with_scopes(true)
@@ -1201,15 +1208,15 @@ fn shift_range(range: &mut GeneratedRange, line: u32, source: u32, name: u32) {
 #[test]
 fn compose_keeps_original_scopes_and_drops_ranges() {
     // `generated` maps the output to an intermediate file, `input` maps that file to the original.
-    let mut generated = map_with(&[], &["intermediate.js"]);
+    let mut generated = map_with(&[], &["intermediate.js"]).into_parts();
     generated.tokens = vec![Token::new(0, 0, 0, 0, Some(0), None)].into_boxed_slice();
     generated.ranges = Some(vec![Cow::Borrowed("EAA,FA")]);
-    let mut input = map_with(&[], &["original.js"]);
+    let mut input = map_with(&[], &["original.js"]).into_parts();
     input.tokens = vec![Token::new(0, 0, 0, 0, Some(0), None)].into_boxed_slice();
     input.scopes = Some(vec![Some(Cow::Borrowed("BAAA,CAK"))]);
     input.ranges = Some(vec![Cow::Borrowed("EAA,FK")]);
 
-    let composed = generated.compose(input);
+    let composed = SourceMap::from_parts(generated).compose(SourceMap::from_parts(input));
     assert_eq!(composed.get_encoded_scopes().unwrap().collect::<Vec<_>>(), [Some("BAAA,CAK")]);
     assert!(composed.get_encoded_ranges().is_none());
 }

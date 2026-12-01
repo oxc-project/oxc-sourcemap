@@ -42,6 +42,16 @@ cargo clippy --all-targets --all-features # Run linter
 
 The `just ready` command runs a comprehensive check including git status verification, compilation checks, tests, linting, and formatting.
 
+## Testing
+
+All tests are integration tests in `tests/`. Do not add `#[cfg(test)]` modules or `#[test]` functions under `src/`.
+
+- Tests for a module go in the file named after it: `src/decode.rs` is tested by `tests/decode.rs`. Add to the matching file, or create it.
+- Tests use only the public API of `oxc_sourcemap`, as a downstream crate would. Do not widen visibility (`pub`, `pub(crate)`, test-only accessors) to make something testable.
+- To cover internal behavior, go through the public entry point that reaches it. For example, check the VLQ encoder through `SourceMap::to_json().mappings`, and read or set fields that have no accessor through `SourceMap::into_parts` and `SourceMap::from_parts`.
+- Tests for the `napi` feature start with `#![cfg(feature = "napi")]`. `cargo test` skips them, so run them with `cargo test --features napi`.
+- Doc examples in `src/` are documentation, not unit tests, and stay where they are.
+
 ## Guidelines for AI Agent Contributions
 
 When AI agents contribute to this project:

@@ -236,6 +236,3 @@ pub enum ScopeDecodeMode {
     /// for call sites, so its result can still be rejected when encoded again.
     Strict,
 }
-
-#[cfg(test)]
-mod tests;
