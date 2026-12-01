@@ -79,6 +79,8 @@ impl OwnedSourceMap {
     /// deserialization path internally, then detaches to `'static` so the
     /// result outlives `value`.
     ///
+    /// Index maps are flattened, as [`SourceMap::from_json_string`] does.
+    ///
     /// # Errors
     /// Returns `serde_json` and VLQ decode errors.
     pub fn from_json_string(value: &str) -> Result<Self> {

@@ -54,6 +54,26 @@ impl Token {
         }
     }
 
+    /// Translate this token for a section of an index map that starts at `line_offset` and,
+    /// on the section's first line, `column_offset`. Returns `None` when the generated position
+    /// does not fit in a `u32`.
+    #[inline]
+    pub(crate) fn offset_by_section(
+        self,
+        line_offset: u32,
+        column_offset: u32,
+        source_offset: u32,
+        name_offset: u32,
+    ) -> Option<Self> {
+        let dst_col = if self.dst_line == 0 {
+            self.dst_col.checked_add(column_offset)?
+        } else {
+            self.dst_col
+        };
+        let dst_line = self.dst_line.checked_add(line_offset)?;
+        Some(Self { dst_line, dst_col, ..self.translated(0, source_offset, name_offset) })
+    }
+
     #[inline]
     pub fn get_dst_line(&self) -> u32 {
         self.dst_line

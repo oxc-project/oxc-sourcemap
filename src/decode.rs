@@ -13,7 +13,9 @@ use std::borrow::Cow;
 #[cfg(feature = "napi")]
 use napi_derive::napi;
 
+use crate::concat_sourcemap_builder::{ScopeInput, join_scope_inputs};
 use crate::error::{Error, Result};
+use crate::scopes::Offsets;
 use crate::token::INVALID_ID;
 use crate::{SourceMap, Token};
 
@@ -64,22 +66,28 @@ pub struct JSONSourceMap {
     pub ranges: Option<Vec<String>>,
 }
 
+/// Deserializes a regular source map. An index map (with a `sections` field) is an error, since
+/// `JSONSourceMap` has no room for its sections: use [`SourceMap::from_json_string`] instead.
 impl<'de> serde::Deserialize<'de> for JSONSourceMap {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
+        use serde::de::Error as _;
         let json: BorrowedJSONSourceMap<'de> = serde::Deserialize::deserialize(deserializer)?;
+        if json.sections.is_some() {
+            return Err(D::Error::custom(
+                "`JSONSourceMap` does not support index maps, use `SourceMap::from_json_string`",
+            ));
+        }
+        let mappings = json.mappings.ok_or_else(|| D::Error::missing_field("mappings"))?;
+        let sources = json.sources.ok_or_else(|| D::Error::missing_field("sources"))?;
         Ok(Self {
             version: json.version,
             file: json.file.map(|s| s.0.into_owned()),
-            mappings: json.mappings.into_owned(),
+            mappings: mappings.0.into_owned(),
             source_root: json.source_root.map(|s| s.0.into_owned()),
-            sources: json
-                .sources
-                .into_iter()
-                .map(|source| source.map(|s| s.0.into_owned()))
-                .collect(),
+            sources: sources.into_iter().map(|source| source.map(|s| s.0.into_owned())).collect(),
             sources_content: json.sources_content.map(|content| {
                 content.into_iter().map(|item| item.map(|s| s.0.into_owned())).collect()
             }),
@@ -157,6 +165,9 @@ struct BorrowedString<'a>(#[serde(borrow)] Cow<'a, str>);
 /// lifetime: each `Cow::Borrowed` is a zero-copy slice into that buffer, and
 /// only escaped strings (which serde_json must unescape into a fresh `String`)
 /// land in `Cow::Owned`.
+///
+/// It covers both regular and index maps, so the fields that only one of them
+/// requires are optional here.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BorrowedJSONSourceMap<'a> {
@@ -165,11 +176,11 @@ struct BorrowedJSONSourceMap<'a> {
     #[serde(borrow)]
     file: Option<BorrowedString<'a>>,
     #[serde(borrow)]
-    mappings: Cow<'a, str>,
+    mappings: Option<BorrowedString<'a>>,
     #[serde(borrow)]
     source_root: Option<BorrowedString<'a>>,
     #[serde(borrow)]
-    sources: Vec<Option<BorrowedString<'a>>>,
+    sources: Option<Vec<Option<BorrowedString<'a>>>>,
     #[serde(borrow)]
     sources_content: Option<Vec<Option<BorrowedString<'a>>>>,
     #[serde(borrow, default)]
@@ -185,6 +196,24 @@ struct BorrowedJSONSourceMap<'a> {
     scopes: LenientScopes<'a>,
     #[serde(borrow, default)]
     ranges: LenientRanges<'a>,
+    /// The sections of an index map.
+    #[serde(borrow)]
+    sections: Option<Vec<BorrowedSection<'a>>>,
+}
+
+/// An entry of an index map's `sections`.
+#[derive(serde::Deserialize)]
+struct BorrowedSection<'a> {
+    offset: SectionOffset,
+    #[serde(borrow)]
+    map: BorrowedJSONSourceMap<'a>,
+}
+
+/// Where a section starts in the generated code.
+#[derive(serde::Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SectionOffset {
+    line: u32,
+    column: u32,
 }
 
 /// The `scopes` field: a list of strings or nulls. A value of any other shape is ignored rather
@@ -359,19 +388,34 @@ fn resolve_ignore_list(
     }
 }
 
+/// Parse and decode a source map or an index map
+/// ([ParseSourceMap](https://tc39.es/ecma426/#sec-ParseSourceMap)).
 pub fn decode_from_string(value: &str) -> Result<SourceMap<'_>> {
-    let json: BorrowedJSONSourceMap<'_> = serde_json::from_str(value)?;
+    decode_any(serde_json::from_str(value)?)
+}
+
+/// Decode a source map or an index map
+/// ([DecodeSourceMap](https://tc39.es/ecma426/#sec-DecodeSourceMap)).
+fn decode_any(json: BorrowedJSONSourceMap<'_>) -> Result<SourceMap<'_>> {
+    if json.sections.is_some() { decode_index_map(json) } else { decode_borrowed(json) }
+}
+
+/// Decode a regular source map.
+fn decode_borrowed(json: BorrowedJSONSourceMap<'_>) -> Result<SourceMap<'_>> {
+    let missing = |field| Error::BadJson(serde::de::Error::missing_field(field));
+    let mappings = json.mappings.ok_or_else(|| missing("mappings"))?;
+    let sources = json.sources.ok_or_else(|| missing("sources"))?;
 
     let ignore_list = resolve_ignore_list(json.ignore_list, json.x_google_ignore_list)?;
-    validate_ignore_list(ignore_list.as_deref(), json.sources.len())?;
+    validate_ignore_list(ignore_list.as_deref(), sources.len())?;
 
-    let tokens = decode_mapping(&json.mappings, json.names.len(), json.sources.len())?;
+    let tokens = decode_mapping(&mappings.0, json.names.len(), sources.len())?;
 
     Ok(SourceMap {
         file: json.file.map(|s| s.0),
         names: json.names.into_iter().map(|s| s.0).collect(),
         source_root: json.source_root.map(|s| s.0),
-        sources: json.sources.into_iter().map(|source| source.map(|s| s.0)).collect(),
+        sources: sources.into_iter().map(|source| source.map(|s| s.0)).collect(),
         source_contents: json
             .sources_content
             .unwrap_or_default()
@@ -385,6 +429,97 @@ pub fn decode_from_string(value: &str) -> Result<SourceMap<'_>> {
         scopes: json.scopes.0,
         ranges: json.ranges.0,
     })
+}
+
+/// Decode an index map
+/// ([DecodeIndexSourceMap](https://tc39.es/ecma426/#sec-DecodeIndexSourceMap)) by joining its
+/// sections into one regular map.
+///
+/// A section's map may be an index map itself. Each section's `sourceRoot` is prepended to its
+/// sources, since the result has a single `sourceRoot`. The sections' original scopes are kept,
+/// but generated ranges are dropped: the Scopes proposal does not define them for index maps.
+fn decode_index_map(json: BorrowedJSONSourceMap<'_>) -> Result<SourceMap<'_>> {
+    if json.mappings.is_some() {
+        return Err(Error::InvalidIndexMap("an index map cannot have a `mappings` field"));
+    }
+    let mut map = SourceMap {
+        file: json.file.map(|s| s.0),
+        debug_id: json.debug_id.map(|s| s.0).filter(|id| is_debug_id(id)),
+        ..SourceMap::default()
+    };
+    let mut tokens = Vec::new();
+    let mut ignore_list: Option<Vec<u32>> = None;
+    let mut scope_inputs = Vec::new();
+    let mut previous_offset = None;
+    let mut previous_last_mapping = None;
+
+    for BorrowedSection { offset, map: section } in json.sections.unwrap_or_default() {
+        // Sections must be sorted, and each must start after the previous section's last mapping.
+        // The spec's algorithm only rejects a section starting *before* that mapping, but then the
+        // sections would still overlap at it.
+        if previous_offset.is_some_and(|previous| offset < previous)
+            || previous_last_mapping.is_some_and(|last| (offset.line, offset.column) <= last)
+        {
+            return Err(Error::InvalidIndexMap("sections must be sorted and must not overlap"));
+        }
+        // Nesting is bounded by `serde_json`'s recursion limit.
+        let section = decode_any(section)?.into_parts();
+        let source_offset = map.sources.len() as u32;
+        let name_offset = map.names.len() as u32;
+
+        tokens.reserve(section.tokens.len());
+        for token in &section.tokens {
+            let token = token
+                .offset_by_section(offset.line, offset.column, source_offset, name_offset)
+                .ok_or(Error::InvalidIndexMap("a mapping is offset past the largest position"))?;
+            tokens.push(token);
+        }
+        if let Some(last) = tokens.last().filter(|_| !section.tokens.is_empty()) {
+            previous_last_mapping = Some((last.dst_line, last.dst_col));
+        }
+        previous_offset = Some(offset);
+
+        if let Some(section_ignore_list) = section.ignore_list {
+            let ignore_list = ignore_list.get_or_insert_with(Vec::new);
+            ignore_list.extend(section_ignore_list.into_iter().map(|index| index + source_offset));
+        }
+        if section.scopes.is_some() {
+            scope_inputs.push(ScopeInput::new(
+                section.scopes,
+                None,
+                section.names.len(),
+                section.sources.len(),
+                Offsets { line: 0, source: source_offset, name: name_offset },
+            ));
+        }
+        let prefix = source_root_prefix(section.source_root.as_deref());
+        let mut source_contents = section.source_contents;
+        source_contents.resize(section.sources.len(), None);
+        map.sources.extend(section.sources.into_iter().map(|source| {
+            source.map(|source| match &prefix {
+                Some(prefix) => Cow::Owned(format!("{prefix}{source}")),
+                None => source,
+            })
+        }));
+        map.source_contents.extend(source_contents);
+        map.names.extend(section.names);
+    }
+
+    map.tokens = tokens.into_boxed_slice();
+    map.ignore_list = ignore_list;
+    map.scopes = join_scope_inputs(scope_inputs, map.sources.len()).0;
+    Ok(map)
+}
+
+/// The prefix that `sourceRoot` adds to each source
+/// ([DecodeSourceMapSources](https://tc39.es/ecma426/#sec-DecodeSourceMapSources)): the root,
+/// with a trailing `/` when it has none.
+///
+/// An empty `sourceRoot` adds nothing, as in browsers and the tc39 test suite, where the spec's
+/// algorithm would add `/`.
+fn source_root_prefix(source_root: Option<&str>) -> Option<String> {
+    let root = source_root.filter(|root| !root.is_empty())?;
+    Some(if root.ends_with('/') { root.to_owned() } else { format!("{root}/") })
 }
 
 fn validate_ignore_list(ignore_list: Option<&[u32]>, sources_len: usize) -> Result<()> {
@@ -1164,5 +1299,157 @@ mod tests {
         ] {
             assert_eq!(decode(invalid), None, "{invalid:?}");
         }
+    }
+
+    /// Generated line and column, original line and column, source and name of a token.
+    type TokenTuple = (u32, u32, u32, u32, Option<u32>, Option<u32>);
+
+    fn token_tuples(sm: &SourceMap<'_>) -> Vec<TokenTuple> {
+        sm.get_tokens()
+            .map(|token| {
+                (
+                    token.get_dst_line(),
+                    token.get_dst_col(),
+                    token.get_src_line(),
+                    token.get_src_col(),
+                    token.get_source_id(),
+                    token.get_name_id(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn decode_index_map() {
+        let input = r#"{
+            "version": 3,
+            "file": "out.js",
+            "debugId": "85314830-023f-4cf1-a267-535f4e37bb17",
+            "sections": [
+                {
+                    "offset": {"line": 0, "column": 0},
+                    "map": {
+                        "version": 3, "file": "a.min.js", "sourceRoot": "lib",
+                        "names": ["x"], "sources": ["a.js"], "sourcesContent": ["A"],
+                        "mappings": "AAAAA;AACA", "ignoreList": [0],
+                        "debugId": "a938a92f-3074-41f7-bfdb-1038430a983c"
+                    }
+                },
+                {
+                    "offset": {"line": 2, "column": 5},
+                    "map": {
+                        "version": 3, "names": ["y"], "sources": ["b.js", null],
+                        "mappings": "CAAAA;ACAA", "x_google_ignoreList": [0]
+                    }
+                }
+            ]
+        }"#;
+        let sm = SourceMap::from_json_string(input).unwrap();
+        assert_eq!(sm.get_file(), Some("out.js"));
+        assert_eq!(sm.get_debug_id(), Some("85314830-023f-4cf1-a267-535f4e37bb17"));
+        // Each section's `sourceRoot` is applied to its own sources.
+        assert_eq!(sm.get_source_root(), None);
+        assert_eq!(sm.get_sources().collect::<Vec<_>>(), [Some("lib/a.js"), Some("b.js"), None]);
+        assert_eq!(sm.get_source_contents().collect::<Vec<_>>(), [Some("A"), None, None]);
+        assert_eq!(sm.get_names().collect::<Vec<_>>(), ["x", "y"]);
+        assert_eq!(sm.get_ignore_list(), Some(&[0, 1][..]));
+        // The column offset only applies to the first line of a section.
+        assert_eq!(
+            token_tuples(&sm),
+            [
+                (0, 0, 0, 0, Some(0), Some(0)),
+                (1, 0, 1, 0, Some(0), None),
+                (2, 6, 0, 0, Some(1), Some(1)),
+                (3, 0, 0, 0, Some(2), None),
+            ]
+        );
+        // The flattened map encodes as a regular source map.
+        let reencoded = sm.to_json_string();
+        assert_eq!(
+            token_tuples(&SourceMap::from_json_string(&reencoded).unwrap()),
+            token_tuples(&sm)
+        );
+        assert_eq!(
+            token_tuples(&crate::OwnedSourceMap::from_json_string(input).unwrap().into_inner()),
+            token_tuples(&sm)
+        );
+    }
+
+    #[test]
+    fn decode_nested_index_map() {
+        let input = r#"{"version":3,"sections":[
+            {"offset":{"line":0,"column":0},"map":{"version":3,"names":[],"sources":["a.js"],"mappings":"AAAA"}},
+            {"offset":{"line":1,"column":2},"map":{"version":3,"sections":[
+                {"offset":{"line":0,"column":3},"map":{"version":3,"names":[],"sources":["b.js"],"mappings":"AAAA;AAAA"}}
+            ]}}
+        ]}"#;
+        let sm = SourceMap::from_json_string(input).unwrap();
+        assert_eq!(sm.get_sources().collect::<Vec<_>>(), [Some("a.js"), Some("b.js")]);
+        assert_eq!(
+            token_tuples(&sm),
+            [(0, 0, 0, 0, Some(0), None), (1, 5, 0, 0, Some(1), None), (2, 0, 0, 0, Some(1), None)]
+        );
+    }
+
+    #[test]
+    fn decode_index_map_scopes() {
+        // Original scopes are kept, with their names renumbered; generated ranges are dropped.
+        let input = r#"{"version":3,"sections":[
+            {"offset":{"line":0,"column":0},"map":{"version":3,"names":["m"],"sources":["a.js"],"mappings":""}},
+            {"offset":{"line":1,"column":0},"map":{"version":3,"names":["n"],"sources":["b.js"],"mappings":"",
+                "scopes":["BBAAA,CAK"],"ranges":["EAA,FK"]}}
+        ]}"#;
+        let sm = SourceMap::from_json_string(input).unwrap();
+        let info = sm.decode_scope_info(crate::ScopeDecodeMode::Strict).unwrap().unwrap();
+        let scope = crate::OriginalScope {
+            start: crate::Position::new(0, 0),
+            end: crate::Position::new(0, 10),
+            name: Some(1),
+            ..crate::OriginalScope::default()
+        };
+        assert_eq!(info.scopes, [None, Some(vec![scope])]);
+        assert!(info.ranges.is_empty());
+        assert!(sm.get_encoded_ranges().is_none());
+    }
+
+    #[test]
+    fn decode_index_map_errors() {
+        let section = |line: u32, column: u32, mappings: &str| {
+            format!(
+                r#"{{"offset":{{"line":{line},"column":{column}}},"map":{{"version":3,"names":[],"sources":["a.js"],"mappings":"{mappings}"}}}}"#
+            )
+        };
+        let index_map =
+            |sections: &[String]| format!(r#"{{"version":3,"sections":[{}]}}"#, sections.join(","));
+
+        // Sections may start right after the previous section's last mapping.
+        let valid = index_map(&[section(0, 0, "AAAA,CAAA"), section(0, 2, "AAAA")]);
+        assert_eq!(SourceMap::from_json_string(&valid).unwrap().get_tokens().len(), 3);
+        let valid =
+            index_map(&[section(0, 0, "AAAA,CAAA"), section(0, 2, ""), section(0, 2, "AAAA")]);
+        assert_eq!(SourceMap::from_json_string(&valid).unwrap().get_tokens().len(), 3);
+        assert!(SourceMap::from_json_string(r#"{"version":3,"sections":[]}"#).is_ok());
+
+        for (input, case) in [
+            (index_map(&[section(1, 0, ""), section(0, 5, "")]), "unsorted offsets"),
+            (index_map(&[section(0, 0, "AAAA,CAAA"), section(0, 1, "AAAA")]), "overlap"),
+            (index_map(&[section(0, 0, "AAAA,CAAA"), section(0, 1, "")]), "empty overlap"),
+            (index_map(&[section(u32::MAX, 0, ";AAAA")]), "position overflow"),
+            (index_map(&[section(0, u32::MAX, "CAAA")]), "column overflow"),
+            (r#"{"version":3,"mappings":"","sections":[]}"#.into(), "mappings field"),
+        ] {
+            assert!(
+                matches!(SourceMap::from_json_string(&input), Err(Error::InvalidIndexMap(_))),
+                "{case}"
+            );
+        }
+        // Errors in a section's map fail the whole index map.
+        let input = index_map(&[section(0, 0, "AAAA!")]);
+        assert!(matches!(SourceMap::from_json_string(&input), Err(Error::VlqInvalidBase64(b'!'))));
+        let input = r#"{"version":3,"sections":[{"offset":{"line":0,"column":0},"map":{"version":3,"sources":[]}}]}"#;
+        assert!(matches!(SourceMap::from_json_string(input), Err(Error::BadJson(_))));
+
+        // `JSONSourceMap` cannot represent an index map.
+        assert!(serde_json::from_str::<JSONSourceMap>(r#"{"version":3,"sections":[]}"#).is_err());
     }
 }
