@@ -310,7 +310,7 @@ mod tests {
         "sourcesContent": ["AC"],
         "mappings": "AAAAA",
         "ignoreList": [0],
-        "debugId": "dbg"
+        "debugId": "85314830-023f-4cf1-a267-535f4e37bb17"
     }"#;
 
     #[test]
@@ -319,7 +319,7 @@ mod tests {
         assert_eq!(sm.get_file(), Some("out.js"));
         assert_eq!(sm.get_source_root(), Some("root"));
         assert_eq!(sm.get_ignore_list(), Some(&[0][..]));
-        assert_eq!(sm.get_debug_id(), Some("dbg"));
+        assert_eq!(sm.get_debug_id(), Some("85314830-023f-4cf1-a267-535f4e37bb17"));
         assert_eq!(sm.get_names().collect::<Vec<_>>(), vec!["n0"]);
         assert_eq!(sm.get_sources().collect::<Vec<_>>(), vec![Some("a.js")]);
         assert_eq!(sm.get_source_contents().collect::<Vec<_>>(), vec![Some("AC")]);
