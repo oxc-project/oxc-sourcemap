@@ -432,12 +432,13 @@ fn decode_relative_call_sites() {
 
 #[test]
 fn unknown_and_vendor_items_are_ignored() {
-    // `V` vendor extensions and unknown tags (here `K` and `Z`) may appear at any level and carry
-    // any number of values. Start items may also carry trailing values for future extensions.
+    // `V` vendor extensions, which carry at least a name index, and unknown tags (here `K` and
+    // `Z`), with any number of values, may appear at any level. Start items may also carry
+    // trailing values for future extensions.
     let json = json_map(
         r#"["vendor", "global"]"#,
         r#"["a.js"]"#,
-        r#","scopes":["VAB,BCAACZZ,KAAAA,CBA,V"],"ranges":["ZZZ,EAAA,VAAA,K,FB"]"#,
+        r#","scopes":["VAB,BCAACZZ,KAAAA,CBA,VA"],"ranges":["ZZZ,EAAA,VAAA,K,FB"]"#,
     );
     let info = decode_strict(&json).unwrap().unwrap();
     assert_eq!(
@@ -502,14 +503,10 @@ fn strict_and_lax_modes() {
         (r#","scopes":["BAAA,DA,CAK"],"ranges":["ECAAA,GB,HBAEB,FK"]"#, "sub-range"),
         // Hidden flag without the stack frame flag.
         (r#","ranges":["EIA,FK"]"#, "hidden"),
-        // Variables item outside of any scope.
-        (r#","scopes":["DA"]"#, "stray variables"),
-        // Empty item.
-        (r#","scopes":["BAAA,,CAK"]"#, "empty item"),
+        // A relative name index that is negative: `B` is -0, which stands for -2^31.
+        (r#","scopes":["BBAAB,CAA"]"#, "negative index"),
         // More `scopes` entries than sources.
         (r#","scopes":["BAAA,CAK", null]"#, "extra entry"),
-        // Duplicate call sites.
-        (r#","scopes":["BEAA,CAK"],"ranges":["ECAAA,IAAA,IAAA,FK"]"#, "duplicate call site"),
     ];
     for (fields, case) in cases {
         let json = json_map(r#"["a"]"#, r#"["a.js"]"#, fields);
@@ -517,15 +514,17 @@ fn strict_and_lax_modes() {
         assert!(decode_lax(&json).is_some(), "{case}");
     }
 
-    // In lax mode, unusable references become `None`; variable indices are kept.
+    // In lax mode, unusable references become `None`; variable indices are kept. A negative index
+    // is clamped to 0.
     let json = json_map(
         r#"["a"]"#,
         r#"["a.js"]"#,
-        r#","scopes":["BDAAAC,DCC,CAK"],"ranges":["ECAAA,GBC,FK","EAU,IGAA,FK"]"#,
+        r#","scopes":["BDAAAC,DCC,BBAAB,CAA,CAK"],"ranges":["ECAAA,GBC,FK","EAU,IGAA,FK"]"#,
     );
     let info = decode_lax(&json).unwrap();
     let scope = &info.scopes[0].as_ref().unwrap()[0];
     assert_eq!((scope.name, scope.kind, scope.variables.as_slice()), (Some(0), None, &[1, 2][..]));
+    assert_eq!(scope.children[0].name, Some(0));
     assert_eq!(
         info.ranges[0].bindings,
         [vec![Binding::new(p(0, 0), Some(0))], vec![Binding::new(p(0, 0), None)]]
@@ -542,14 +541,38 @@ fn malformed_strings() {
         (r#","scopes":["BAAA,C!A"]"#, "invalid character"),
         (r#","scopes":["BAAA,CAg"]"#, "dangling continuation"),
         (r#","scopes":["BAAA,CA//////////////"]"#, "overflow"),
-        (r#","scopes":["BAAA,CA+/////H"]"#, "position overflow"),
+        (r#","scopes":["BAAA,CA+/////H"]"#, "over 32 bits"),
+        (r#","scopes":["BAAA,,CAK"]"#, "empty item"),
+        (r#","scopes":["BAAA,CAK,"]"#, "trailing comma"),
+        (r#","scopes":["DA"]"#, "variables outside of a scope"),
+        (r#","scopes":["BAAA,D,CAA"]"#, "variables item without variables"),
+        (r#","scopes":["BAAA,DA,DA,CAA"]"#, "duplicate variables"),
+        (r#","scopes":["BAAA,VA,DA,CAA"]"#, "variables after a vendor item"),
+        (r#","scopes":["BAAA,BAAA,CAA,DA,CAA"]"#, "variables after a child scope"),
+        (r#","scopes":["BAAA,V,CAA"]"#, "vendor item without a name"),
         (r#","ranges":["EAA"]"#, "unclosed range"),
         (r#","ranges":["FA"]"#, "range end without start"),
         (r#","ranges":["EAA,FAAA"]"#, "range end with three values"),
         (r#","ranges":["EAA,F"]"#, "range end without values"),
+        (r#","ranges":["EAA,FA,"]"#, "trailing comma in ranges"),
+        (r#","ranges":["GA"]"#, "bindings outside of a range"),
+        (r#","ranges":["EAA,G,FA"]"#, "bindings item without bindings"),
+        (r#","ranges":["EAA,GA,GA,FA"]"#, "duplicate bindings"),
+        (r#","ranges":["EAA,IAAA,GA,FA"]"#, "bindings after the call site"),
+        (r#","ranges":["EAA,HAAAA,GA,FA"]"#, "bindings after a sub-range binding"),
+        (r#","ranges":["EAA,EAA,FA,GA,FA"]"#, "bindings after a child range"),
+        (r#","ranges":["HAAAA"]"#, "sub-range binding outside of a range"),
         (r#","ranges":["EAA,HA,FA"]"#, "sub-range binding without bindings"),
         (r#","ranges":["EAA,HAA,FA"]"#, "incomplete sub-range binding"),
+        (r#","ranges":["IAAA"]"#, "call site outside of a range"),
+        (r#","ranges":["EAA,IAA,FA"]"#, "call site with two values"),
+        (r#","ranges":["EAA,IAAAA,FA"]"#, "call site with four values"),
+        (r#","ranges":["EAA,IAAA,IAAA,FA"]"#, "duplicate call site"),
+        (r#","ranges":["EAA,IAAA,JA,FA"]"#, "relative call site after a call site"),
+        (r#","ranges":["EAA,HAAAA,IAAA,FA"]"#, "call site after a sub-range binding"),
+        (r#","ranges":["EAA,VA,IAAA,FA"]"#, "call site after a vendor item"),
         (r#","ranges":["EAA,JAAAA,FA"]"#, "relative call site with four values"),
+        (r#","ranges":["EAA,V,FA"]"#, "vendor item without a name in ranges"),
     ] {
         let json = json_map(r#"[]"#, r#"["a.js"]"#, fields);
         assert!(decode_strict(&json).is_err(), "{case}");
@@ -565,9 +588,58 @@ fn malformed_strings() {
 }
 
 #[test]
+fn range_item_order() {
+    // The order the grammar allows: start, bindings, call site, then sub-range bindings, child
+    // ranges and other items in any order, and the end.
+    let json = json_map(
+        r#"["a"]"#,
+        r#"["a.js"]"#,
+        r#","scopes":["BEAA,DA,CAK"],"ranges":["ECAAA,GB,IAAA,HAACA,VA,EAB,FC,HAAEB,FC"]"#,
+    );
+    let info = decode_strict(&json).unwrap().unwrap();
+    assert_eq!(
+        info.ranges,
+        [GeneratedRange {
+            start: p(0, 0),
+            end: p(0, 5),
+            definition: Some(ScopeRef::new(0, 0)),
+            call_site: Some(OriginalPosition::new(0, 0, 0)),
+            bindings: vec![vec![
+                Binding::new(p(0, 0), Some(0)),
+                Binding::new(p(0, 2), None),
+                Binding::new(p(0, 4), Some(0)),
+            ]],
+            children: vec![GeneratedRange { start: p(0, 1), end: p(0, 3), ..Default::default() }],
+            ..Default::default()
+        }]
+    );
+}
+
+#[test]
+fn vlq_values_are_32_bit() {
+    // `//////D` is 2^32 - 1, the largest value, and leading zero digits do not count towards the
+    // limit.
+    let json = json_map(
+        r#"[]"#,
+        r#"["a.js", "b.js"]"#,
+        r#","scopes":["BAAA,CA//////D","BAAhggggggggA,CAA"]"#,
+    );
+    let info = decode_strict(&json).unwrap().unwrap();
+    assert_eq!(info.scopes[0].as_ref().unwrap()[0].end, p(0, u32::MAX));
+    assert_eq!(info.scopes[1].as_ref().unwrap()[0].start, p(0, 1));
+    // `ggggggE` is 2^32.
+    let json = json_map(r#"[]"#, r#"["a.js"]"#, r#","scopes":["BAAA,CAggggggE"]"#);
+    assert!(matches!(decode_strict(&json), Err(Error::VlqOverflow)));
+    assert_eq!(decode_lax(&json).unwrap().scopes, [None]);
+    // A byte that is not a base64 digit.
+    let json = json_map(r#"[]"#, r#"["a.js"]"#, r#","scopes":["BAAA,C*A"]"#);
+    assert!(matches!(decode_strict(&json), Err(Error::VlqInvalidBase64(b'*'))));
+}
+
+#[test]
 fn position_offset_overflow() {
-    // `////////////P` is `u64::MAX`, which overflows when added to a non-zero position.
-    const MAX: &str = "////////////P";
+    // `//////D` is `u32::MAX`, which overflows when added to a non-zero position.
+    const MAX: &str = "//////D";
     // Source 0 scopes: "outer" at 2:4 containing the stack frame "inner" at 3:8.
     let nested = r#""BACE,BEBI,CBA,CBA""#;
     for (scopes, ranges, case) in [
@@ -686,15 +758,14 @@ fn json_fields_are_lenient() {
             Some(vec![None, None, None, None, Some(""), None]),
             Some(vec!["", "EAA,FA"]),
         ),
-        // A single string is one ranges segment.
-        (r#","ranges":"EAA,FA""#, None, Some(vec!["EAA,FA"])),
+        // `ranges` must be a list too.
+        (r#","ranges":"EAA,FA""#, None, None),
         // Escaped strings are unescaped.
         (
             r#","scopes":["BAAA\u002cCAA"],"ranges":["E\u0041A,FA"]"#,
             Some(vec![Some("BAAA,CAA")]),
             Some(vec!["EAA,FA"]),
         ),
-        (r#","ranges":"E\u0041A,FA""#, None, Some(vec!["EAA,FA"])),
     ] {
         let json = json_map(r#"[]"#, r#"["a.js"]"#, fields);
         let sm = SourceMap::from_json_string(&json).unwrap();
