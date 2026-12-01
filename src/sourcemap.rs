@@ -65,8 +65,6 @@ impl<'a> SourceMap<'a> {
 
     /// Decode a deserialized source map.
     ///
-    /// An invalid `debugId` (not a UUID) is ignored, as the Debug ID proposal specifies.
-    ///
     /// # Errors
     ///
     /// Returns an error for an unsupported version, malformed mappings, or invalid
@@ -83,8 +81,7 @@ impl<'a> SourceMap<'a> {
     /// An [index map](https://tc39.es/ecma426/#sec-index-source-map), with `sections` instead of
     /// `mappings`, is flattened into a regular source map: the sections' sources, names,
     /// `ignoreList`s and scopes are concatenated, each section's `sourceRoot` is applied to its
-    /// sources, and its mappings are moved to its offset. The sections' ranges are dropped. An
-    /// invalid `debugId` (not a UUID) is ignored, as the Debug ID proposal specifies.
+    /// sources, and its mappings are moved to its offset. The sections' ranges are dropped.
     ///
     /// # Errors
     ///
@@ -207,7 +204,7 @@ impl<'a> SourceMap<'a> {
     }
 
     /// Set `debugId`. Per the Debug ID proposal it should be a UUID, such as
-    /// `85314830-023f-4cf1-a267-535f4e37bb17`; decoding ignores other values.
+    /// `85314830-023f-4cf1-a267-535f4e37bb17`.
     pub fn set_debug_id(&mut self, debug_id: &str) {
         self.debug_id = Some(Cow::Owned(debug_id.to_owned()));
     }

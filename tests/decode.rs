@@ -354,27 +354,23 @@ fn decode_negative_column_beats_size_check() {
 }
 
 #[test]
-fn decode_debug_id_must_be_a_uuid() {
-    let decode = |debug_id: &str| {
+fn decode_keeps_any_debug_id() {
+    // The Debug ID proposal requires a UUID, but decoding keeps any value, as Rollup does, so a
+    // plugin's `debugId` survives a round trip.
+    for debug_id in
+        ["85314830-023f-4cf1-a267-535f4e37bb17", "", "dbg", "B4330B5F171A262E64756E2164756E21"]
+    {
         let input = format!(
             r#"{{"version":3,"names":[],"sources":[],"mappings":"","debugId":"{debug_id}"}}"#
         );
-        SourceMap::from_json_string(&input).unwrap().get_debug_id().map(str::to_owned)
-    };
-    for valid in ["85314830-023f-4cf1-a267-535f4e37bb17", "85314830-023F-4CF1-A267-535F4E37BB17"] {
-        assert_eq!(decode(valid).as_deref(), Some(valid));
-    }
-    for invalid in [
-        "",
-        "dbg",
-        "85314830023f4cf1a267535f4e37bb17",
-        "{85314830-023f-4cf1-a267-535f4e37bb17}",
-        "85314830-023f-4cf1-a267-535f4e37bb1",
-        "85314830-023f-4cf1-a267-535f4e37bb17-",
-        "8531483-0023f-4cf1-a267-535f4e37bb17",
-        "85314830-023f-4cf1-a267-535f4e37bb1g",
-    ] {
-        assert_eq!(decode(invalid), None, "{invalid:?}");
+        let sm = SourceMap::from_json_string(&input).unwrap();
+        assert_eq!(sm.get_debug_id(), Some(debug_id), "from_json_string {debug_id:?}");
+        let sm = SourceMap::from_json(serde_json::from_str(&input).unwrap()).unwrap();
+        assert_eq!(sm.get_debug_id(), Some(debug_id), "from_json {debug_id:?}");
+
+        let index_map = format!(r#"{{"version":3,"sections":[],"debugId":"{debug_id}"}}"#);
+        let sm = SourceMap::from_json_string(&index_map).unwrap();
+        assert_eq!(sm.get_debug_id(), Some(debug_id), "index map {debug_id:?}");
     }
 }
 
