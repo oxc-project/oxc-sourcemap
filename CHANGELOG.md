@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.0.0](https://github.com/oxc-project/oxc-sourcemap/compare/v10.0.1...v11.0.0) - 2026-12-01
+
+### Added
+
+- *(decode)* [**breaking**] support index maps ([#537](https://github.com/oxc-project/oxc-sourcemap/pull/537))
+- make scope information in `ConcatSourceMapBuilder` opt-in ([#524](https://github.com/oxc-project/oxc-sourcemap/pull/524))
+- [**breaking**] support ECMA-426 scopes and ranges ([#523](https://github.com/oxc-project/oxc-sourcemap/pull/523))
+
+### Fixed
+
+- *(scopes)* [**breaking**] follow the scopes proposal grammar ([#538](https://github.com/oxc-project/oxc-sourcemap/pull/538))
+- *(decode)* ignore a debugId that is not a UUID ([#536](https://github.com/oxc-project/oxc-sourcemap/pull/536))
+- *(decode)* [**breaking**] follow the ECMA-426 mappings grammar ([#535](https://github.com/oxc-project/oxc-sourcemap/pull/535))
+- ignore names on unmapped tokens in the concat name baseline ([#532](https://github.com/oxc-project/oxc-sourcemap/pull/532))
+
+### Other
+
+- Revert "fix(decode): ignore a debugId that is not a UUID ([#536](https://github.com/oxc-project/oxc-sourcemap/pull/536))" ([#542](https://github.com/oxc-project/oxc-sourcemap/pull/542))
+- move unit tests to integration tests ([#541](https://github.com/oxc-project/oxc-sourcemap/pull/541))
+- *(encode)* escape long strings in chunks instead of reserving 6x their size ([#519](https://github.com/oxc-project/oxc-sourcemap/pull/519))
+
 ## [10.0.1](https://github.com/oxc-project/oxc-sourcemap/compare/v10.0.0...v10.0.1) - 2026-11-26
 
 ### Fixed
