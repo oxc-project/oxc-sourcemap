@@ -46,7 +46,11 @@ jobs:
         with:
           save-cache: ${{ github.ref_name == 'main' }}
       - name: Clone tc39 source-map-tests
-        run: git clone https://github.com/tc39/source-map-tests.git tests/source-map-tests
+        # Pinned so that new upstream tests do not break unrelated changes; keep in sync with the
+        # `init` recipe in the justfile.
+        run: |
+          git clone https://github.com/tc39/source-map-tests.git tests/source-map-tests
+          git -C tests/source-map-tests checkout --quiet bc255a703449b2bc10989772d940df5bf37acf4f
       - run: cargo check --all-targets --all-features
       - run: cargo test
 
