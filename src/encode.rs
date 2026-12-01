@@ -858,9 +858,11 @@ mod tests {
         // the output is malformed JSON.
         sm.set_debug_id("id-with-\"quote\"-and-\\backslash");
         let json = sm.to_json_string();
-        // Round-trip must succeed (would fail if the quote isn't escaped).
-        let roundtripped = SourceMap::from_json_string(&json).unwrap();
-        assert_eq!(roundtripped.get_debug_id(), Some("id-with-\"quote\"-and-\\backslash"));
+        // The output must be valid JSON (it would not be if the quote isn't escaped). Decoding
+        // ignores the value, since it is not a UUID.
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["debugId"], "id-with-\"quote\"-and-\\backslash");
+        assert_eq!(SourceMap::from_json_string(&json).unwrap().get_debug_id(), None);
     }
 
     #[test]

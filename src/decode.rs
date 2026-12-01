@@ -2,7 +2,8 @@
 //! [ECMA-426](https://tc39.es/ecma426/#sec-decoding-source-maps).
 //!
 //! Where the spec lets a decoder "optionally report an error", decoding fails, except for the
-//! scope information (see [`ScopeDecodeMode`](crate::ScopeDecodeMode)).
+//! scope information (see [`ScopeDecodeMode`](crate::ScopeDecodeMode)) and an invalid `debugId`,
+//! which is ignored.
 //!
 //! The mappings decoder started as a port of
 //! <https://github.com/getsentry/rust-sourcemap/blob/9.1.0/src/decoder.rs>.
@@ -38,7 +39,10 @@ pub struct JSONSourceMap {
     pub sources_content: Option<Vec<Option<String>>>,
     /// A list of symbol names used by the "mappings" entry.
     pub names: Vec<String>,
-    /// An optional field containing the debugId for this sourcemap.
+    /// An optional field containing the debugId for this sourcemap
+    /// ([Debug ID proposal](https://github.com/tc39/ecma426/blob/main/proposals/debug-id.md)).
+    ///
+    /// Decoding ignores a value that is not a UUID.
     pub debug_id: Option<String>,
     /// Identifies third-party sources (such as framework code or bundler-generated code), allowing developers to avoid code that they don't want to see or step through, without having to configure this beforehand.
     /// The `ignoreList` field refers to the `sources` array, and lists the indices of all the known third-party sources in that source map.
@@ -126,10 +130,19 @@ pub fn decode(json: JSONSourceMap) -> Result<SourceMap<'static>> {
         tokens: tokens.into_boxed_slice(),
         token_chunks: None,
         ignore_list: json.ignore_list,
-        debug_id: json.debug_id.map(Cow::Owned),
+        debug_id: json.debug_id.filter(|id| is_debug_id(id)).map(Cow::Owned),
         scopes: json.scopes.map(|scopes| scopes.into_iter().map(|s| s.map(Cow::Owned)).collect()),
         ranges: json.ranges.map(|ranges| ranges.into_iter().map(Cow::Owned).collect()),
     })
+}
+
+/// Whether `id` is a Debug ID: a UUID in the `8-4-4-4-12` hexadecimal format.
+fn is_debug_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
 }
 
 // Serde's `borrow` attribute only specializes deserialization for a direct
@@ -368,7 +381,7 @@ pub fn decode_from_string(value: &str) -> Result<SourceMap<'_>> {
         tokens: tokens.into_boxed_slice(),
         token_chunks: None,
         ignore_list,
-        debug_id: json.debug_id.map(|s| s.0),
+        debug_id: json.debug_id.map(|s| s.0).filter(|id| is_debug_id(id)),
         scopes: json.scopes.0,
         ranges: json.ranges.0,
     })
@@ -786,7 +799,7 @@ mod tests {
             "sources": ["a.js"],
             "sourcesContent": ["c"],
             "mappings": "AAAAA",
-            "debugId": "dbg",
+            "debugId": "85314830-023f-4cf1-a267-535f4e37bb17",
             "ignoreList": [0],
             "x_google_ignoreList": false
         }))
@@ -794,7 +807,7 @@ mod tests {
         let sm = SourceMap::from_json(json).unwrap();
         assert_eq!(sm.get_file(), Some("f.js"));
         assert_eq!(sm.get_source_root(), Some("r"));
-        assert_eq!(sm.get_debug_id(), Some("dbg"));
+        assert_eq!(sm.get_debug_id(), Some("85314830-023f-4cf1-a267-535f4e37bb17"));
         assert_eq!(sm.get_ignore_list(), Some(&[0][..]));
         assert_eq!(sm.get_source_content(0), Some("c"));
         assert_eq!(sm.get_name(0), Some("n"));
@@ -1124,5 +1137,32 @@ mod tests {
         let mut out = [0i64; 5];
         let err = parse_vlq_segment_into(b"", &mut cursor, &mut out).unwrap_err();
         assert!(matches!(err, Error::VlqNoValues));
+    }
+
+    #[test]
+    fn decode_debug_id_must_be_a_uuid() {
+        let decode = |debug_id: &str| {
+            let input = format!(
+                r#"{{"version":3,"names":[],"sources":[],"mappings":"","debugId":"{debug_id}"}}"#
+            );
+            SourceMap::from_json_string(&input).unwrap().get_debug_id().map(str::to_owned)
+        };
+        for valid in
+            ["85314830-023f-4cf1-a267-535f4e37bb17", "85314830-023F-4CF1-A267-535F4E37BB17"]
+        {
+            assert_eq!(decode(valid).as_deref(), Some(valid));
+        }
+        for invalid in [
+            "",
+            "dbg",
+            "85314830023f4cf1a267535f4e37bb17",
+            "{85314830-023f-4cf1-a267-535f4e37bb17}",
+            "85314830-023f-4cf1-a267-535f4e37bb1",
+            "85314830-023f-4cf1-a267-535f4e37bb17-",
+            "8531483-0023f-4cf1-a267-535f4e37bb17",
+            "85314830-023f-4cf1-a267-535f4e37bb1g",
+        ] {
+            assert_eq!(decode(invalid), None, "{invalid:?}");
+        }
     }
 }

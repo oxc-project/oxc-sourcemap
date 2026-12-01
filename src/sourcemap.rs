@@ -65,6 +65,8 @@ impl<'a> SourceMap<'a> {
 
     /// Decode a deserialized source map.
     ///
+    /// An invalid `debugId` (not a UUID) is ignored, as the Debug ID proposal specifies.
+    ///
     /// # Errors
     ///
     /// Returns an error for an unsupported version, malformed mappings, or invalid
@@ -77,6 +79,8 @@ impl<'a> SourceMap<'a> {
     ///
     /// The returned `SourceMap` borrows string data from `value` for any
     /// fields that have no JSON escape sequences; everything else is owned.
+    ///
+    /// An invalid `debugId` (not a UUID) is ignored, as the Debug ID proposal specifies.
     ///
     /// # Errors
     ///
@@ -198,6 +202,8 @@ impl<'a> SourceMap<'a> {
         self.ignore_list = Some(ignore_list);
     }
 
+    /// Set `debugId`. Per the Debug ID proposal it should be a UUID, such as
+    /// `85314830-023f-4cf1-a267-535f4e37bb17`; decoding ignores other values.
     pub fn set_debug_id(&mut self, debug_id: &str) {
         self.debug_id = Some(Cow::Owned(debug_id.to_owned()));
     }
