@@ -128,12 +128,9 @@ fn lenient_scopes(value: Unknown<'_>) -> napi::Result<Option<Vec<Option<String>>
     entries.into_iter().map(lenient_string).collect::<napi::Result<_>>().map(Some)
 }
 
-/// A list of strings, where an entry of any other type is an empty string. A single string, as
-/// in earlier drafts, is one segment. A value of any other shape is ignored.
+/// A list of strings, where an entry of any other type is an empty string. A value of any other
+/// shape is ignored.
 fn lenient_ranges(value: Unknown<'_>) -> napi::Result<Option<Vec<String>>> {
-    if let Some(segment) = lenient_string(value)? {
-        return Ok(Some(vec![segment]));
-    }
     let Some(entries) = array_entries(value)? else { return Ok(None) };
     entries
         .into_iter()

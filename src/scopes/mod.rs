@@ -36,6 +36,8 @@ const TAG_GENERATED_RANGE_SUB_RANGE_BINDING: u64 = 0x7;
 const TAG_GENERATED_RANGE_CALL_SITE: u64 = 0x8;
 /// `J`: call site relative to the definition of an enclosing generated range.
 const TAG_GENERATED_RANGE_RELATIVE_CALL_SITE: u64 = 0x9;
+/// `V`: vendor extension, in both scopes and ranges.
+const TAG_VENDOR_EXTENSION: u64 = 0x15;
 
 /// The deepest nesting of original scopes, and of generated ranges, that decoding accepts.
 ///
@@ -211,17 +213,19 @@ impl ScopeInfo {
 /// scope information.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ScopeDecodeMode {
-    /// Decode leniently, never failing, like the lax mode of Chrome DevTools' scopes codec.
+    /// Decode as the spec does, without reporting the errors it lets consumers ignore, and never
+    /// fail.
     ///
-    /// Items that cannot be used are dropped: references to missing names, sources or scopes
-    /// become `None`, and misplaced items are ignored. Variable indices are kept as-is even when
-    /// they are out of bounds, so bindings still line up with variables. A string that does not
-    /// parse discards its contents: the source's entry becomes `None`, or all ranges are dropped.
-    /// Scopes or ranges nested more than 512 levels deep count as not parsing.
+    /// References to missing names, sources or scopes become `None`, and negative relative
+    /// indices are clamped to 0. Variable indices are kept as-is even when they are out of
+    /// bounds, so bindings still line up with variables.
     ///
-    /// This is more lenient than the spec's grammar in places: an empty item is skipped and the
-    /// variables of repeated variables items are appended, where the spec would discard the whole
-    /// string.
+    /// A string that does not follow the grammar discards its contents: the source's entry
+    /// becomes `None`, or all ranges are dropped. This includes misplaced items, such as a
+    /// variables item that does not directly follow its scope's start, and items with the wrong
+    /// number of values. Values that do not fit in 32 bits, for which the spec would reject the
+    /// whole source map, and scopes or ranges nested more than 512 levels deep are treated the
+    /// same way.
     #[default]
     Lax,
     /// Fail with an [`Error`](crate::Error) on malformed strings and inconsistent items, where

@@ -61,8 +61,7 @@ pub struct JSONSourceMap {
     pub scopes: Option<Vec<Option<String>>>,
     /// Encoded generated ranges, as a list of segments. See [`SourceMap::decode_scope_info`].
     ///
-    /// JSON input that is a single string is read as one segment, anything else that is not a
-    /// list is ignored.
+    /// JSON input that is not a list is ignored.
     pub ranges: Option<Vec<String>>,
 }
 
@@ -222,8 +221,7 @@ struct SectionOffset {
 #[derive(Default)]
 struct LenientScopes<'a>(Option<Vec<Option<Cow<'a, str>>>>);
 
-/// The `ranges` field: a list of strings. A single string, as in earlier drafts, is one segment.
-/// A value of any other shape is ignored.
+/// The `ranges` field: a list of strings. A value of any other shape is ignored.
 #[derive(Default)]
 struct LenientRanges<'a>(Option<Vec<Cow<'a, str>>>);
 
@@ -342,7 +340,7 @@ lenient_visitor! {
 
 lenient_visitor! {
     LenientRangesVisitor -> LenientRanges<'a>, "a list of strings",
-    str(s) => LenientRanges(Some(vec![s])),
+    str(_s) => LenientRanges(None),
     seq(seq) => {
         let mut ranges = Vec::with_capacity(seq.size_hint().unwrap_or(0));
         while let Some(LenientString(segment)) = seq.next_element()? {

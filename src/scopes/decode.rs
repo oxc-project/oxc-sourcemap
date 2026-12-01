@@ -61,13 +61,30 @@ struct Decoder {
     flat: Vec<Vec<FlatScope>>,
 }
 
-/// A generated range whose end item has not been seen yet.
-struct OpenRange {
-    range: GeneratedRange,
-    /// Sub-range bindings are applied when the range ends, so they work regardless of whether
-    /// they come before or after the bindings item.
-    sub_range_bindings: Vec<(u64, Vec<Binding>)>,
-    has_bindings: bool,
+/// The open range that a call site item belongs to, and the ranges enclosing it. The grammar only
+/// allows a call site directly after the start of its range, or after the bindings that follow
+/// it.
+fn call_site_range(
+    previous_tag: Option<u64>,
+    stack: &mut [GeneratedRange],
+) -> Result<(&mut GeneratedRange, &[GeneratedRange])> {
+    match (previous_tag, stack.split_last_mut()) {
+        (Some(TAG_GENERATED_RANGE_START | TAG_GENERATED_RANGE_BINDINGS), Some((open, parents))) => {
+            Ok((open, parents))
+        }
+        _ => Err(Error::InvalidScopes(
+            "call site item not directly after a range start or its bindings",
+        )),
+    }
+}
+
+/// Check a vendor extension item, which must name the extension. Its contents are ignored.
+fn vendor_extension(fields: &Fields<'_>) -> Result<()> {
+    if fields.has_next() {
+        Ok(())
+    } else {
+        Err(Error::InvalidScopes("vendor extension item without a name"))
+    }
 }
 
 impl Decoder {
@@ -106,13 +123,12 @@ impl Decoder {
         let mut variable = 0;
 
         let mut values = Vec::new();
+        let mut previous_tag = None;
         for item in items(encoded) {
             parse_item(item, &mut values)?;
             let mut fields = Fields::new(&values);
-            let Some(tag) = fields.next() else {
-                self.report(Error::InvalidScopes("empty item"))?;
-                continue;
-            };
+            let tag = fields.next().ok_or(Error::InvalidScopes("empty item"))?;
+            let previous_tag = previous_tag.replace(tag);
             match tag {
                 TAG_ORIGINAL_SCOPE_START => {
                     if stack.len() >= MAX_NESTING_DEPTH {
@@ -155,15 +171,16 @@ impl Decoder {
                     }
                 }
                 TAG_ORIGINAL_SCOPE_VARIABLES => {
-                    let Some((scope, flat_index)) = stack.last_mut() else {
-                        self.report(Error::InvalidScopes("variables outside of a scope"))?;
-                        continue;
+                    // The grammar only allows variables directly after the start of their scope.
+                    let (Some(TAG_ORIGINAL_SCOPE_START), Some((scope, flat_index))) =
+                        (previous_tag, stack.last_mut())
+                    else {
+                        return Err(Error::InvalidScopes(
+                            "variables item not directly after a scope start",
+                        ));
                     };
-                    if !scope.variables.is_empty() {
-                        self.report(Error::InvalidScopes("duplicate variables item"))?;
-                    }
                     if !fields.has_next() {
-                        self.report(Error::InvalidScopes("variables item without variables"))?;
+                        return Err(Error::InvalidScopes("variables item without variables"));
                     }
                     while let Some(value) = fields.next() {
                         let index = self.accumulate_index(&mut variable, signed(value))?;
@@ -175,7 +192,8 @@ impl Decoder {
                     }
                     flat[*flat_index].variables_len = scope.variables.len();
                 }
-                // Vendor extensions and unknown items are ignored.
+                TAG_VENDOR_EXTENSION => vendor_extension(&fields)?,
+                // Unknown items are ignored.
                 _ => {}
             }
         }
@@ -210,20 +228,20 @@ impl Decoder {
 
     fn try_segment(&self, segment: &str) -> Result<Vec<GeneratedRange>> {
         let mut result = Vec::new();
-        let mut stack: Vec<OpenRange> = Vec::new();
+        // The ranges whose end item has not been seen yet.
+        let mut stack: Vec<GeneratedRange> = Vec::new();
 
         let mut position = PositionAccumulator::default();
         let mut definition_source = 0;
         let mut definition_scope = 0;
 
         let mut values = Vec::new();
+        let mut previous_tag = None;
         for item in items(segment) {
             parse_item(item, &mut values)?;
             let mut fields = Fields::new(&values);
-            let Some(tag) = fields.next() else {
-                self.report(Error::InvalidScopes("empty item"))?;
-                continue;
-            };
+            let tag = fields.next().ok_or(Error::InvalidScopes("empty item"))?;
+            let previous_tag = previous_tag.replace(tag);
             match tag {
                 TAG_GENERATED_RANGE_START => {
                     if stack.len() >= MAX_NESTING_DEPTH {
@@ -265,16 +283,12 @@ impl Decoder {
                         }
                     };
                     // Any further values are reserved for future extensions.
-                    stack.push(OpenRange {
-                        range: GeneratedRange {
-                            start,
-                            end: start,
-                            definition,
-                            stack_frame_type,
-                            ..GeneratedRange::default()
-                        },
-                        sub_range_bindings: Vec::new(),
-                        has_bindings: false,
+                    stack.push(GeneratedRange {
+                        start,
+                        end: start,
+                        definition,
+                        stack_frame_type,
+                        ..GeneratedRange::default()
                     });
                 }
                 TAG_GENERATED_RANGE_END => {
@@ -290,44 +304,34 @@ impl Decoder {
                         }
                     };
                     let end = position.accumulate(line, column)?;
-                    let Some(open) = stack.pop() else {
+                    let Some(mut range) = stack.pop() else {
                         return Err(Error::InvalidScopes("range end without a matching start"));
                     };
-                    let mut range = open.range;
                     range.end = end;
-                    for (variable_index, mut bindings) in open.sub_range_bindings {
-                        match usize::try_from(variable_index)
-                            .ok()
-                            .and_then(|index| range.bindings.get_mut(index))
-                        {
-                            Some(variable_bindings) => variable_bindings.append(&mut bindings),
-                            None => self.report(Error::InvalidScopes(
-                                "sub-range binding for a variable without a binding",
-                            ))?,
-                        }
-                    }
                     match stack.last_mut() {
-                        Some(parent) => parent.range.children.push(range),
+                        Some(parent) => parent.children.push(range),
                         None => result.push(range),
                     }
                 }
                 TAG_GENERATED_RANGE_BINDINGS => {
-                    let Some(open) = stack.last_mut() else {
-                        self.report(Error::InvalidScopes("bindings outside of a range"))?;
-                        continue;
+                    // The grammar only allows bindings directly after the start of their range.
+                    let (Some(TAG_GENERATED_RANGE_START), Some(open)) =
+                        (previous_tag, stack.last_mut())
+                    else {
+                        return Err(Error::InvalidScopes(
+                            "bindings item not directly after a range start",
+                        ));
                     };
-                    if open.has_bindings {
-                        self.report(Error::InvalidScopes("duplicate bindings item"))?;
+                    if !fields.has_next() {
+                        return Err(Error::InvalidScopes("bindings item without bindings"));
                     }
-                    open.has_bindings = true;
-                    let start = open.range.start;
+                    let start = open.start;
                     let mut bindings = Vec::with_capacity(fields.remaining());
                     while let Some(value) = fields.next() {
                         bindings.push(vec![Binding::new(start, self.binding_expression(value)?)]);
                     }
                     if self.mode == ScopeDecodeMode::Strict {
                         let variables_len = open
-                            .range
                             .definition
                             .map(|definition| self.flat_scope(definition).variables_len);
                         if variables_len != Some(bindings.len()) {
@@ -336,16 +340,15 @@ impl Decoder {
                             ));
                         }
                     }
-                    open.range.bindings = bindings;
+                    open.bindings = bindings;
                 }
                 TAG_GENERATED_RANGE_SUB_RANGE_BINDING => {
                     let Some(open) = stack.last_mut() else {
-                        self.report(Error::InvalidScopes("sub-range binding outside of a range"))?;
-                        continue;
+                        return Err(Error::InvalidScopes("sub-range binding outside of a range"));
                     };
                     let variable_index = fields.unsigned()?;
                     // Each sub-range is relative to the previous one, starting at the range start.
-                    let mut from = PositionAccumulator::at(open.range.start);
+                    let mut from = PositionAccumulator::at(open.start);
                     let mut bindings = Vec::new();
                     while let Some(line) = fields.next() {
                         let from = from.accumulate(line, fields.unsigned()?)?;
@@ -355,22 +358,31 @@ impl Decoder {
                     if bindings.is_empty() {
                         return Err(Error::InvalidScopes("sub-range binding without bindings"));
                     }
-                    // Per the spec, several items for one variable concatenate their bindings.
-                    open.sub_range_bindings.push((variable_index, bindings));
+                    // The bindings item, if any, came before. Several items for one variable
+                    // concatenate their bindings.
+                    match usize::try_from(variable_index)
+                        .ok()
+                        .and_then(|index| open.bindings.get_mut(index))
+                    {
+                        Some(variable_bindings) => variable_bindings.append(&mut bindings),
+                        None => self.report(Error::InvalidScopes(
+                            "sub-range binding for a variable without a binding",
+                        ))?,
+                    }
                 }
                 TAG_GENERATED_RANGE_CALL_SITE => {
+                    let (open, _) = call_site_range(previous_tag, &mut stack)?;
+                    if fields.remaining() != 3 {
+                        return Err(Error::InvalidScopes("call site must have three values"));
+                    }
                     let source = to_u32(fields.unsigned()?)?;
                     let line = to_u32(fields.unsigned()?)?;
                     let column = to_u32(fields.unsigned()?)?;
-                    let Some(open) = stack.last_mut() else {
-                        self.report(Error::InvalidScopes("call site outside of a range"))?;
-                        continue;
-                    };
                     if source as usize >= self.sources_len {
                         self.report(Error::BadSourceReference(source))?;
                         continue;
                     }
-                    self.set_call_site(open, OriginalPosition::new(source, line, column))?;
+                    open.call_site = Some(OriginalPosition::new(source, line, column));
                 }
                 TAG_GENERATED_RANGE_RELATIVE_CALL_SITE => {
                     let relative = match fields.remaining() {
@@ -397,15 +409,12 @@ impl Decoder {
                     };
                     // The call site is relative to the definition of an enclosing range,
                     // counting only ranges with a definition, nearest first.
-                    let Some((open, parents)) = stack.split_last_mut() else {
-                        self.report(Error::InvalidScopes("call site outside of a range"))?;
-                        continue;
-                    };
+                    let (open, parents) = call_site_range(previous_tag, &mut stack)?;
                     let parent = usize::try_from(parent_index).ok().and_then(|parent_index| {
                         parents
                             .iter()
                             .rev()
-                            .filter_map(|parent| parent.range.definition)
+                            .filter_map(|parent| parent.definition)
                             .nth(parent_index)
                     });
                     let Some(parent) = parent else {
@@ -429,9 +438,10 @@ impl Decoder {
                             )
                         }
                     };
-                    self.set_call_site(open, call_site)?;
+                    open.call_site = Some(call_site);
                 }
-                // Vendor extensions and unknown items are ignored.
+                TAG_VENDOR_EXTENSION => vendor_extension(&fields)?,
+                // Unknown items are ignored.
                 _ => {}
             }
         }
@@ -440,14 +450,6 @@ impl Decoder {
             return Err(Error::InvalidScopes("range start without a matching end"));
         }
         Ok(result)
-    }
-
-    fn set_call_site(&self, open: &mut OpenRange, call_site: OriginalPosition) -> Result<()> {
-        if open.range.call_site.is_some() {
-            self.report(Error::InvalidScopes("duplicate call site item"))?;
-        }
-        open.range.call_site = Some(call_site);
-        Ok(())
     }
 
     fn flat_scope(&self, scope: ScopeRef) -> &FlatScope {
@@ -584,14 +586,21 @@ impl<'v> Fields<'v> {
     }
 }
 
-/// Interpret a raw VLQ value as signed: the sign is stored in the lowest bit.
+/// Interpret a raw VLQ value as signed: the sign is stored in the lowest bit, and `-0` stands for
+/// -2^31.
 fn signed(value: u64) -> i64 {
     // `value >> 1` has its top bit clear, so the cast cannot wrap.
     let magnitude = (value >> 1) as i64;
-    if value & 1 == 1 { -magnitude } else { magnitude }
+    match (value & 1 == 1, magnitude) {
+        (true, 0) => -(1 << 31),
+        (true, magnitude) => -magnitude,
+        (false, magnitude) => magnitude,
+    }
 }
 
 /// Decode all base64 VLQ values of `item` into `values` (cleared first), without sign handling.
+///
+/// Each value must fit in 32 bits, sign bit included.
 fn parse_item(item: &str, values: &mut Vec<u64>) -> Result<()> {
     values.clear();
     let mut bytes = item.bytes();
@@ -601,14 +610,17 @@ fn parse_item(item: &str, values: &mut Vec<u64>) -> Result<()> {
         let mut shift = 0u32;
         loop {
             let payload = u64::from(digit & 0b1_1111);
-            if shift >= u64::BITS || (payload << shift) >> shift != payload {
-                return Err(Error::VlqOverflow);
+            // Leading zero digits do not count towards the limit.
+            if payload != 0 {
+                if shift >= 32 || payload > u64::from(u32::MAX >> shift) {
+                    return Err(Error::VlqOverflow);
+                }
+                value |= payload << shift;
             }
-            value |= payload << shift;
             if digit & 0b10_0000 == 0 {
                 break;
             }
-            shift += 5;
+            shift = (shift + 5).min(32);
             // A continuation bit on the last digit of the item.
             let Some(byte) = bytes.next() else { return Err(Error::VlqLeftover) };
             digit = base64_value(byte)?;
@@ -625,6 +637,6 @@ fn base64_value(byte: u8) -> Result<u8> {
         b'0'..=b'9' => Ok(byte - b'0' + 52),
         b'+' => Ok(62),
         b'/' => Ok(63),
-        _ => Err(Error::InvalidScopes("invalid base64 character")),
+        _ => Err(Error::VlqInvalidBase64(byte)),
     }
 }
