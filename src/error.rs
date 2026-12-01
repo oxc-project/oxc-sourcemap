@@ -6,8 +6,10 @@ pub enum Error {
     VlqLeftover,
     /// a VLQ string was empty and no values could be decoded.
     VlqNoValues,
-    /// The input encoded a number that didn't fit into i64.
+    /// The input encoded a number that didn't fit into 32 bits.
     VlqOverflow,
+    /// a VLQ string contained a byte that is not a base64 digit
+    VlqInvalidBase64(u8),
     /// `serde_json` parsing failure
     BadJson(serde_json::Error),
     /// a mapping segment had an unsupported size
@@ -24,7 +26,12 @@ impl fmt::Display for Error {
         match self {
             Error::VlqLeftover => write!(f, "VLQ string was malformed and data was left over"),
             Error::VlqNoValues => write!(f, "VLQ string was empty and no values could be decoded"),
-            Error::VlqOverflow => write!(f, "The input encoded a number that didn't fit into i64"),
+            Error::VlqOverflow => {
+                write!(f, "The input encoded a number that didn't fit into 32 bits")
+            }
+            Error::VlqInvalidBase64(byte) => {
+                write!(f, "VLQ string contained the invalid base64 byte {byte:#04x}")
+            }
             Error::BadJson(err) => write!(f, "JSON parsing error: {err}"),
             Error::BadSegmentSize(size) => {
                 write!(f, "Mapping segment had an unsupported size of {size}")
@@ -77,7 +84,11 @@ mod tests {
         );
         assert_eq!(
             Error::VlqOverflow.to_string(),
-            "The input encoded a number that didn't fit into i64"
+            "The input encoded a number that didn't fit into 32 bits"
+        );
+        assert_eq!(
+            Error::VlqInvalidBase64(b'!').to_string(),
+            "VLQ string contained the invalid base64 byte 0x21"
         );
         assert!(Error::BadJson(bad_json_error()).to_string().starts_with("JSON parsing error:"));
         assert_eq!(

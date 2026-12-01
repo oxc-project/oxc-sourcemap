@@ -1,5 +1,12 @@
-/// Port from https://github.com/getsentry/rust-sourcemap/blob/9.1.0/src/decoder.rs
-/// It is a helper for decoding VLQ sourcemap strings to `SourceMap`.
+//! Decoding of source map JSON into [`SourceMap`], following
+//! [ECMA-426](https://tc39.es/ecma426/#sec-decoding-source-maps).
+//!
+//! Where the spec lets a decoder "optionally report an error", decoding fails, except for the
+//! scope information (see [`ScopeDecodeMode`](crate::ScopeDecodeMode)).
+//!
+//! The mappings decoder started as a port of
+//! <https://github.com/getsentry/rust-sourcemap/blob/9.1.0/src/decoder.rs>.
+
 use std::borrow::Cow;
 
 #[cfg(feature = "napi")]
@@ -378,6 +385,9 @@ fn validate_ignore_list(ignore_list: Option<&[u32]>, sources_len: usize) -> Resu
     Ok(())
 }
 
+/// Decode the `mappings` field
+/// ([DecodeMappings](https://tc39.es/ecma426/#sec-DecodeMappings)), sorted by generated
+/// position.
 fn decode_mapping(mapping: &str, names_len: usize, sources_len: usize) -> Result<Vec<Token>> {
     let mapping = mapping.as_bytes();
 
@@ -389,6 +399,9 @@ fn decode_mapping(mapping: &str, names_len: usize, sources_len: usize) -> Result
     let mut src_line = 0;
     let mut src_col = 0;
     let mut name_id = 0;
+    // The bitwise OR of all generated column deltas, which is negative when a column moves
+    // backwards and the segments of its line are out of order.
+    let mut column_deltas = 0i64;
 
     // Source map segments are delta-encoded and interpreted relative to previous values.
     //
@@ -402,69 +415,85 @@ fn decode_mapping(mapping: &str, names_len: usize, sources_len: usize) -> Result
     // * `;` advances generated line and resets generated column
     let mut cursor = 0usize;
     let mut nums = [0i64; 5];
-    while cursor < mapping.len() {
-        match mapping[cursor] {
-            b',' => {
-                // Empty segment, skip.
-                cursor += 1;
-            }
-            b';' => {
+    'lines: loop {
+        // At the start of a line: an empty line, the end, or the line's first segment.
+        match mapping.get(cursor) {
+            None => break,
+            Some(b';') => {
                 // New destination line. Destination columns are line-relative.
                 dst_line = dst_line.wrapping_add(1);
                 dst_col = 0;
                 cursor += 1;
+                continue;
             }
-            _ => {
-                let nums_len = parse_vlq_segment_into(mapping, &mut cursor, &mut nums)?;
+            Some(_) => {}
+        }
+        loop {
+            // A segment follows the start of a line and each `,`. Where a `,` is followed by a
+            // delimiter or the end instead, this fails on a segment without values.
+            let nums_len = parse_vlq_segment_into(mapping, &mut cursor, &mut nums)?;
 
-                // `nums[0]` is always generated column delta.
-                let new_dst_col = i64::from(dst_col) + nums[0];
-                dst_col = u32::try_from(new_dst_col).map_err(|_| Error::BadSegmentSize(0))?;
+            // `nums[0]` is always generated column delta.
+            column_deltas |= nums[0];
+            let new_dst_col = i64::from(dst_col) + nums[0];
+            dst_col = u32::try_from(new_dst_col).map_err(|_| Error::BadSegmentSize(0))?;
 
-                let mut src = INVALID_ID;
-                let mut name = INVALID_ID;
+            let mut src = INVALID_ID;
+            let mut name = INVALID_ID;
 
-                if nums_len > 1 {
-                    if nums_len != 4 && nums_len != 5 {
-                        return Err(Error::BadSegmentSize(nums_len as u32));
-                    }
-
-                    // Source/name fields are also delta-encoded.
-                    let new_src_id = i64::from(src_id) + nums[1];
-                    if new_src_id < 0 || new_src_id >= sources_len as i64 {
-                        return Err(Error::BadSourceReference(src_id));
-                    }
-                    src_id = new_src_id as u32;
-                    src = src_id;
-
-                    let new_src_line = i64::from(src_line) + nums[2];
-                    src_line = u32::try_from(new_src_line).map_err(|_| Error::BadSegmentSize(0))?;
-
-                    let new_src_col = i64::from(src_col) + nums[3];
-                    src_col = u32::try_from(new_src_col).map_err(|_| Error::BadSegmentSize(0))?;
-
-                    if nums_len > 4 {
-                        name_id = u32::try_from(i64::from(name_id) + nums[4])
-                            .map_err(|_| Error::BadNameReference(INVALID_ID))?;
-                        if name_id as usize >= names_len {
-                            return Err(Error::BadNameReference(name_id));
-                        }
-                        name = name_id;
-                    }
+            if nums_len > 1 {
+                if nums_len != 4 && nums_len != 5 {
+                    return Err(Error::BadSegmentSize(nums_len as u32));
                 }
 
-                tokens.push(Token::new(
-                    dst_line,
-                    dst_col,
-                    src_line,
-                    src_col,
-                    if src == INVALID_ID { None } else { Some(src) },
-                    if name == INVALID_ID { None } else { Some(name) },
-                ));
+                // Source/name fields are also delta-encoded.
+                let new_src_id = i64::from(src_id) + nums[1];
+                if new_src_id < 0 || new_src_id >= sources_len as i64 {
+                    return Err(Error::BadSourceReference(
+                        u32::try_from(new_src_id).unwrap_or(INVALID_ID),
+                    ));
+                }
+                src_id = new_src_id as u32;
+                src = src_id;
+
+                let new_src_line = i64::from(src_line) + nums[2];
+                src_line = u32::try_from(new_src_line).map_err(|_| Error::BadSegmentSize(0))?;
+
+                let new_src_col = i64::from(src_col) + nums[3];
+                src_col = u32::try_from(new_src_col).map_err(|_| Error::BadSegmentSize(0))?;
+
+                if nums_len > 4 {
+                    name_id = u32::try_from(i64::from(name_id) + nums[4])
+                        .map_err(|_| Error::BadNameReference(INVALID_ID))?;
+                    if name_id as usize >= names_len {
+                        return Err(Error::BadNameReference(name_id));
+                    }
+                    name = name_id;
+                }
             }
+
+            tokens.push(Token::new(
+                dst_line,
+                dst_col,
+                src_line,
+                src_col,
+                if src == INVALID_ID { None } else { Some(src) },
+                if name == INVALID_ID { None } else { Some(name) },
+            ));
+
+            // The segment ends at a delimiter or at the end.
+            if mapping.get(cursor) != Some(&b',') {
+                continue 'lines;
+            }
+            cursor += 1;
         }
     }
 
+    // The spec sorts mappings by generated position. Lines are already in order, and the sort is
+    // stable, so mappings at the same position keep their order.
+    if column_deltas < 0 {
+        tokens.sort_by_key(|token| (token.dst_line, token.dst_col));
+    }
     Ok(tokens)
 }
 
@@ -501,14 +530,14 @@ fn try_fast_4_or_5_segment(mapping: &[u8], cursor: usize, nums: &mut [i64; 5]) -
         B64_DECODE.0[rest[2] as usize] as u8,
         B64_DECODE.0[rest[3] as usize] as u8,
     ];
-    // A table entry with any of the top three bits set (`& 0xE0`) is either a
-    // delimiter (`-1` → `0xFF`) or has the VLQ continuation bit (32..=63)
+    // A table entry with any of the top three bits set (`& 0xE0`) is a
+    // delimiter, an invalid byte, or has the VLQ continuation bit (32..=63).
     if (v[0] | v[1] | v[2] | v[3]) & 0xE0 != 0 {
         return None;
     }
 
     for i in 0..4 {
-        nums[i] = decode_sign(i64::from(v[i]));
+        nums[i] = single_digit_value(v[i]);
     }
 
     let Some(&b4) = rest.get(4) else { return Some(4) };
@@ -525,7 +554,7 @@ fn try_fast_4_or_5_segment(mapping: &[u8], cursor: usize, nums: &mut [i64; 5]) -
     {
         return None;
     }
-    nums[4] = decode_sign(i64::from(v4));
+    nums[4] = single_digit_value(v4);
     Some(5)
 }
 
@@ -533,26 +562,29 @@ fn try_fast_4_or_5_segment(mapping: &[u8], cursor: usize, nums: &mut [i64; 5]) -
 /// delimiter.
 #[inline(always)]
 fn is_delimiter(entry: u8) -> bool {
-    // delimiters are the table's only negative entries
-    entry & 0x80 != 0
+    entry == DELIMITER as u8
 }
+
+/// [`B64_DECODE`] entry of `,` and `;`.
+const DELIMITER: i8 = -1;
+/// [`B64_DECODE`] entry of bytes that are neither base64 nor a delimiter.
+const INVALID: i8 = i8::MIN;
 
 // Align B64 lookup table on 64-byte boundary for better cache performance
 #[repr(align(64))]
 struct Aligned64([i8; 256]);
 
 /// VLQ decode table. Entry semantics:
-/// * `-1` — segment (`,`) or line (`;`) delimiter, terminates a value scan.
 /// * `0..=63` — base64 payload; bit 5 (value >= 32) is the VLQ continuation flag.
+/// * [`DELIMITER`] — segment (`,`) or line (`;`) delimiter, terminates a value scan.
+/// * [`INVALID`] — any other byte, which fails decoding.
 ///
-/// Bytes outside the base64 alphabet decode as `63`, i.e. exactly like `'/'`
-/// (payload 31 with the continuation bit set). This preserves the historical
-/// lenient behavior: invalid characters are consumed as continuation bytes and
-/// surface as `VlqLeftover`/`VlqOverflow` or garbage values, never a panic.
+/// Both negative entries have the top three bits set, so a single `& 0xE0` test
+/// tells a single-digit value apart from everything else.
 static B64_DECODE: Aligned64 = build_b64_decode();
 
 const fn build_b64_decode() -> Aligned64 {
-    let mut table = [63i8; 256];
+    let mut table = [INVALID; 256];
     let mut i = 0;
     while i < 26 {
         table[(b'A' + i) as usize] = i as i8;
@@ -566,8 +598,8 @@ const fn build_b64_decode() -> Aligned64 {
     }
     table[b'+' as usize] = 62;
     table[b'/' as usize] = 63;
-    table[b',' as usize] = -1;
-    table[b';' as usize] = -1;
+    table[b',' as usize] = DELIMITER;
+    table[b';' as usize] = DELIMITER;
     Aligned64(table)
 }
 
@@ -631,18 +663,26 @@ fn parse_vlq_segment_into(mapping: &[u8], cursor: &mut usize, rv: &mut [i64; 5])
 ///
 /// Returns `Ok(None)` without consuming anything when positioned at a
 /// delimiter (`,` / `;`) or end of input; otherwise consumes the value's bytes.
+///
+/// Values are limited to 32 bits, as in the spec: the digits, sign bit
+/// included, must encode a number below 2^32. Leading zero digits do not
+/// count, so a value may have any number of digits.
 #[inline(always)]
 fn next_vlq(mapping: &[u8], cursor: &mut usize) -> Result<Option<i64>> {
     let Some(&byte) = mapping.get(*cursor) else { return Ok(None) };
     let first = i64::from(B64_DECODE.0[byte as usize]);
     if first < 0 {
-        return Ok(None);
+        return if first == i64::from(DELIMITER) {
+            Ok(None)
+        } else {
+            Err(Error::VlqInvalidBase64(byte))
+        };
     }
     *cursor += 1;
     if first < 32 {
         // No continuation bit: a single-byte value, the dominant case in real
         // mappings (small line/column deltas).
-        return Ok(Some(decode_sign(first)));
+        return Ok(Some(single_digit_value(first as u8)));
     }
 
     let mut cur = first & 0b11111;
@@ -654,30 +694,60 @@ fn next_vlq(mapping: &[u8], cursor: &mut usize) -> Result<Option<i64>> {
         };
         let enc = i64::from(B64_DECODE.0[byte as usize]);
         if enc < 0 {
-            // Delimiter while a continuation was pending.
-            return Err(Error::VlqLeftover);
+            return Err(if enc == i64::from(DELIMITER) {
+                // Delimiter while a continuation was pending.
+                Error::VlqLeftover
+            } else {
+                Error::VlqInvalidBase64(byte)
+            });
         }
         *cursor += 1;
         let payload = enc & 0b11111;
-        // Check the payload as well as the shift count before it can overflow i64.
-        if shift > 62 || payload > i64::MAX >> shift {
+        // Seven digits hold 35 bits, so any further digit must be zero.
+        if shift <= 30 {
+            cur |= payload << shift;
+            shift += 5;
+        } else if payload != 0 {
             return Err(Error::VlqOverflow);
         }
-        cur |= payload << shift;
-        shift += 5;
         if enc < 32 {
-            return Ok(Some(decode_sign(cur)));
+            break;
         }
     }
+    if cur > i64::from(u32::MAX) {
+        return Err(Error::VlqOverflow);
+    }
+    Ok(Some(decode_sign(cur)))
 }
 
-/// VLQ stores the sign in the low bit; remaining bits are the magnitude.
-/// Branchless sign-magnitude decode: `-0` collapses to `0`.
+/// Interpret a VLQ value as signed
+/// ([VLQSignedValue](https://tc39.es/ecma426/#sec-VLQSignedValue)): the low bit is the sign
+/// and the remaining bits are the magnitude. `-0` is -2^31, the one value whose magnitude
+/// does not fit in 31 bits.
 #[inline(always)]
-fn decode_sign(cur: i64) -> i64 {
+const fn decode_sign(cur: i64) -> i64 {
+    if cur == 1 {
+        return -(1 << 31);
+    }
     let mag = cur >> 1;
     let sign = cur & 1;
     (mag ^ -sign) + sign
+}
+
+/// The signed value of a VLQ with a single digit, `0..32`.
+#[inline(always)]
+fn single_digit_value(digit: u8) -> i64 {
+    /// [`decode_sign`] of each single digit, which is cheaper to look up than to compute.
+    static VALUES: [i64; 32] = {
+        let mut values = [0; 32];
+        let mut digit = 0;
+        while digit < 32 {
+            values[digit] = decode_sign(digit as i64);
+            digit += 1;
+        }
+        values
+    };
+    VALUES[usize::from(digit & 0b11111)]
 }
 
 #[cfg(test)]
@@ -716,7 +786,7 @@ mod tests {
             "sources": ["a.js"],
             "sourcesContent": ["c"],
             "mappings": "AAAAA",
-            "debugId": "d",
+            "debugId": "dbg",
             "ignoreList": [0],
             "x_google_ignoreList": false
         }))
@@ -724,7 +794,7 @@ mod tests {
         let sm = SourceMap::from_json(json).unwrap();
         assert_eq!(sm.get_file(), Some("f.js"));
         assert_eq!(sm.get_source_root(), Some("r"));
-        assert_eq!(sm.get_debug_id(), Some("d"));
+        assert_eq!(sm.get_debug_id(), Some("dbg"));
         assert_eq!(sm.get_ignore_list(), Some(&[0][..]));
         assert_eq!(sm.get_source_content(0), Some("c"));
         assert_eq!(sm.get_name(0), Some("n"));
@@ -814,10 +884,8 @@ mod tests {
             ("D", 0),
             ("AADA", 0),
             ("AAAD", 0),
-            ("ggggggI", 0),
-            ("AAggggggIA", 0),
-            ("AAAggggggI", 0),
-            ("+/////H,C", 0),
+            // A segment that starts at -2^31 (`-0`).
+            ("B", 0),
         ] {
             let input =
                 format!(r#"{{"version":3,"names":[],"sources":["a.js"],"mappings":"{mappings}"}}"#);
@@ -825,6 +893,29 @@ mod tests {
                 matches!(SourceMap::from_json_string(&input), Err(Error::BadSegmentSize(n)) if n == expected),
                 "mappings {mappings:?}"
             );
+        }
+    }
+
+    #[test]
+    fn decode_mapping_empty_segments() {
+        // A `,` must be between two segments of a line.
+        for mappings in [",", ",A", "A,", "A,;A", "A,,A", ";,A", "A;,", ",,,,"] {
+            let input =
+                format!(r#"{{"version":3,"names":[],"sources":["a.js"],"mappings":"{mappings}"}}"#);
+            assert!(
+                matches!(SourceMap::from_json_string(&input), Err(Error::VlqNoValues)),
+                "mappings {mappings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_mapping_empty_lines() {
+        // Lines may be empty, including the last one.
+        for mappings in ["", ";", ";;", "A;", ";A", "A;;A,A;"] {
+            let input =
+                format!(r#"{{"version":3,"names":[],"sources":[],"mappings":"{mappings}"}}"#);
+            assert!(SourceMap::from_json_string(&input).is_ok(), "mappings {mappings:?}");
         }
     }
 
@@ -837,15 +928,62 @@ mod tests {
 
     #[test]
     fn decode_mapping_vlq_overflow() {
-        // Reject overflowing shifts and payloads that reach or exceed the i64 sign bit.
-        for mappings in ["gggggggggggggg", "ggggggggggggI", "ggggggggggggQ"] {
-            let input =
-                format!(r#"{{"version":3,"names":[],"sources":[],"mappings":"{mappings}"}}"#);
+        // Values are limited to 32 bits, the sign bit included.
+        for mappings in [
+            "ggggggE",
+            "ggggggI",
+            "+/////H,C",
+            "AAggggggEA",
+            "AAAggggggE",
+            "AAAAggggggE",
+            "ggggggggggggI",
+            // Digits past the first 32 bits must be zero.
+            "ggggggggB",
+        ] {
+            let input = format!(
+                r#"{{"version":3,"names":["n"],"sources":["a.js"],"mappings":"{mappings}"}}"#
+            );
             assert!(
                 matches!(SourceMap::from_json_string(&input), Err(Error::VlqOverflow)),
                 "mappings {mappings:?}"
             );
         }
+    }
+
+    #[test]
+    fn decode_mapping_vlq_32_bit_values() {
+        let decode = |mappings: &str| {
+            let input = format!(
+                r#"{{"version":3,"names":["n"],"sources":["a.js"],"mappings":"{mappings}"}}"#
+            );
+            SourceMap::from_json_string(&input).unwrap().get_tokens().collect::<Vec<_>>()
+        };
+        // 2^31 - 1, the largest value.
+        assert_eq!(decode("+/////D")[0].get_dst_col(), i32::MAX as u32);
+        // Leading zero digits do not count towards the limit.
+        assert_eq!(decode(&format!("{}A", "g".repeat(100)))[0].get_dst_col(), 0);
+        assert_eq!(decode("igggggggggA")[0].get_dst_col(), 1);
+        // `-0` is -2^31, so it can bring a column back from 2^31 - 1 + 1.
+        let columns: Vec<_> = decode("+/////D,C,B").iter().map(Token::get_dst_col).collect();
+        assert_eq!(columns, [0, i32::MAX as u32, 1 << 31]);
+    }
+
+    #[test]
+    fn decode_mapping_sorts_segments() {
+        // Segments of a line in any order, as the spec sorts mappings by generated position.
+        // Mappings at the same position keep their order, and a lookup finds the last of them.
+        let input = r#"{"version":3,"names":[],"sources":["a.js"],"mappings":"KAAA,AACA,LACA,AACA;EAAA,DAAA"}"#;
+        let sm = SourceMap::from_json_string(input).unwrap();
+        let tokens: Vec<_> = sm
+            .get_tokens()
+            .map(|token| (token.get_dst_line(), token.get_dst_col(), token.get_src_line()))
+            .collect();
+        assert_eq!(tokens, [(0, 0, 2), (0, 0, 3), (0, 5, 0), (0, 5, 1), (1, 1, 3), (1, 2, 3)]);
+        let lookup_table = sm.generate_lookup_table();
+        assert_eq!(sm.lookup_token(&lookup_table, 0, 3).unwrap().get_src_line(), 3);
+        assert_eq!(sm.lookup_token(&lookup_table, 0, 9).unwrap().get_src_line(), 1);
+        // Encoding writes the sorted mappings.
+        assert_eq!(sm.to_json().mappings, "AAEA,AACA,KAHA,AACA;CAEA,CAAA");
     }
 
     #[test]
@@ -862,8 +1000,7 @@ mod tests {
             ("AAAAA", "[]", 0),
             ("AAAAE", r#"["name"]"#, 2),
             ("AAAAD", r#"["name"]"#, INVALID_ID),
-            ("AAAAggggggI", r#"["name"]"#, INVALID_ID),
-            ("AAAAhgggggI", r#"["name"]"#, INVALID_ID),
+            ("AAAAB", r#"["name"]"#, INVALID_ID),
         ] {
             let input = format!(
                 r#"{{"version":3,"names":{names},"sources":["a.js"],"mappings":"{mappings}"}}"#
@@ -914,21 +1051,27 @@ mod tests {
     }
 
     #[test]
-    fn decode_invalid_char_behaves_like_slash() {
-        // Bytes outside the base64 alphabet decode as payload 31 with the
-        // continuation bit set — exactly like '/'. A map using '!' must
-        // therefore produce the same tokens as the same map using '/'.
-        let make = |mappings: &str| {
-            format!(r#"{{"version":3,"names":[],"sources":[],"mappings":"{mappings}"}}"#)
-        };
-        let bang_json = make("gD,!C");
-        let slash_json = make("gD,/C");
-        let bang = SourceMap::from_json_string(&bang_json).unwrap();
-        let slash = SourceMap::from_json_string(&slash_json).unwrap();
-        let tokens: Vec<Token> = bang.get_tokens().collect();
-        assert_eq!(tokens, slash.get_tokens().collect::<Vec<Token>>());
-        assert_eq!(tokens[0].get_dst_col(), 48);
-        assert_eq!(tokens[1].get_dst_col(), 1);
+    fn decode_rejects_invalid_characters() {
+        // Bytes outside the base64 alphabet, wherever they are in a segment.
+        for (mappings, byte) in [
+            ("!", b'!'),
+            ("A=", b'='),
+            ("AAAA.AAAA", b'.'),
+            ("AAAA:", b':'),
+            ("AAAAA ", b' '),
+            ("AAAAAA\\n", b'\n'),
+            ("g*", b'*'),
+            ("AAAAgé", 0xc3),
+        ] {
+            let input = format!(
+                r#"{{"version":3,"names":["n"],"sources":["a.js"],"mappings":"{mappings}"}}"#
+            );
+            let err = SourceMap::from_json_string(&input).unwrap_err();
+            assert!(
+                matches!(err, Error::VlqInvalidBase64(b) if b == byte),
+                "{mappings:?}: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -976,10 +1119,7 @@ mod tests {
 
     #[test]
     fn parse_vlq_segment_empty_is_no_values() {
-        // Directly exercise the defensive `VlqNoValues` branch: with the cursor
-        // already at the end of the input, no values can be decoded. This state
-        // is unreachable through `decode_mapping` (which only calls the parser
-        // on a non-delimiter byte), so it is covered here.
+        // With the cursor already at the end of the input, no values can be decoded.
         let mut cursor = 0;
         let mut out = [0i64; 5];
         let err = parse_vlq_segment_into(b"", &mut cursor, &mut out).unwrap_err();
