@@ -2,8 +2,8 @@
 //! [ECMA-426](https://tc39.es/ecma426/#sec-decoding-source-maps).
 //!
 //! Where the spec lets a decoder "optionally report an error", decoding fails, except for the
-//! scope information (see [`ScopeDecodeMode`](crate::ScopeDecodeMode)) and an invalid `debugId`,
-//! which is ignored.
+//! scope information (see [`ScopeDecodeMode`](crate::ScopeDecodeMode)) and a `debugId` that is not
+//! a UUID, which is kept as-is, as Rollup does.
 //!
 //! The mappings decoder started as a port of
 //! <https://github.com/getsentry/rust-sourcemap/blob/9.1.0/src/decoder.rs>.
@@ -44,7 +44,7 @@ pub struct JSONSourceMap {
     /// An optional field containing the debugId for this sourcemap
     /// ([Debug ID proposal](https://github.com/tc39/ecma426/blob/main/proposals/debug-id.md)).
     ///
-    /// Decoding ignores a value that is not a UUID.
+    /// The proposal requires a UUID, but decoding keeps any value.
     pub debug_id: Option<String>,
     /// Identifies third-party sources (such as framework code or bundler-generated code), allowing developers to avoid code that they don't want to see or step through, without having to configure this beforehand.
     /// The `ignoreList` field refers to the `sources` array, and lists the indices of all the known third-party sources in that source map.
@@ -137,19 +137,10 @@ pub fn decode(json: JSONSourceMap) -> Result<SourceMap<'static>> {
         tokens: tokens.into_boxed_slice(),
         token_chunks: None,
         ignore_list: json.ignore_list,
-        debug_id: json.debug_id.filter(|id| is_debug_id(id)).map(Cow::Owned),
+        debug_id: json.debug_id.map(Cow::Owned),
         scopes: json.scopes.map(|scopes| scopes.into_iter().map(|s| s.map(Cow::Owned)).collect()),
         ranges: json.ranges.map(|ranges| ranges.into_iter().map(Cow::Owned).collect()),
     })
-}
-
-/// Whether `id` is a Debug ID: a UUID in the `8-4-4-4-12` hexadecimal format.
-fn is_debug_id(id: &str) -> bool {
-    id.len() == 36
-        && id.bytes().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
 }
 
 // Serde's `borrow` attribute only specializes deserialization for a direct
@@ -423,7 +414,7 @@ fn decode_borrowed(json: BorrowedJSONSourceMap<'_>) -> Result<SourceMap<'_>> {
         tokens: tokens.into_boxed_slice(),
         token_chunks: None,
         ignore_list,
-        debug_id: json.debug_id.map(|s| s.0).filter(|id| is_debug_id(id)),
+        debug_id: json.debug_id.map(|s| s.0),
         scopes: json.scopes.0,
         ranges: json.ranges.0,
     })
@@ -442,7 +433,7 @@ fn decode_index_map(json: BorrowedJSONSourceMap<'_>) -> Result<SourceMap<'_>> {
     }
     let mut map = SourceMap {
         file: json.file.map(|s| s.0),
-        debug_id: json.debug_id.map(|s| s.0).filter(|id| is_debug_id(id)),
+        debug_id: json.debug_id.map(|s| s.0),
         ..SourceMap::default()
     };
     let mut tokens = Vec::new();

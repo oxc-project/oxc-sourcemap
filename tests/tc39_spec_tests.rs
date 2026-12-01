@@ -333,6 +333,7 @@ fn decoding_suites() {
 
     let mut count = 0;
     let mut failures = Vec::new();
+    let mut deviations_seen = Vec::new();
     let mut proposals: Vec<PathBuf> = fs::read_dir(dir.join("decoding"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -350,6 +351,10 @@ fn decoding_suites() {
         for path in maps {
             count += 1;
             let test = format!("{proposal}/{}", path.file_name().unwrap().display());
+            if KNOWN_DEVIATIONS.contains(&test.as_str()) {
+                deviations_seen.push(test);
+                continue;
+            }
             let golden: Value =
                 serde_json::from_str(&read(&path.with_added_extension("golden"))).unwrap();
             // The spec may optionally report an error for this map: failing is also correct.
@@ -380,5 +385,13 @@ fn decoding_suites() {
             }
         }
     }
+    // A deviation whose test was renamed or removed would otherwise go unnoticed.
+    assert_eq!(deviations_seen, KNOWN_DEVIATIONS, "known deviations not found in the suite");
     assert_passed("decoding", count, &failures);
 }
+
+/// Decoding tests whose expected record oxc-sourcemap deliberately does not produce.
+///
+/// * `debug-id/invalid-debug-id.map`: the Debug ID proposal drops a `debugId` that is not a
+///   UUID, but oxc-sourcemap keeps any value, as Rollup does, so that plugins can round-trip it.
+const KNOWN_DEVIATIONS: &[&str] = &["debug-id/invalid-debug-id.map"];
