@@ -80,12 +80,16 @@ impl<'a> SourceMap<'a> {
     /// The returned `SourceMap` borrows string data from `value` for any
     /// fields that have no JSON escape sequences; everything else is owned.
     ///
-    /// An invalid `debugId` (not a UUID) is ignored, as the Debug ID proposal specifies.
+    /// An [index map](https://tc39.es/ecma426/#sec-index-source-map), with `sections` instead of
+    /// `mappings`, is flattened into a regular source map: the sections' sources, names,
+    /// `ignoreList`s and scopes are concatenated, each section's `sourceRoot` is applied to its
+    /// sources, and its mappings are moved to its offset. The sections' ranges are dropped. An
+    /// invalid `debugId` (not a UUID) is ignored, as the Debug ID proposal specifies.
     ///
     /// # Errors
     ///
     /// Returns an error for invalid JSON, an unsupported version, malformed mappings,
-    /// or invalid source or name references.
+    /// invalid source or name references, or sections that are unsorted or overlap.
     pub fn from_json_string(value: &'a str) -> Result<SourceMap<'a>> {
         decode_from_string(value)
     }

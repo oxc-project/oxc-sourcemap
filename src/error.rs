@@ -20,6 +20,8 @@ pub enum Error {
     BadNameReference(u32),
     /// the `scopes` or `ranges` information is malformed or inconsistent
     InvalidScopes(&'static str),
+    /// the sections of an index map are malformed
+    InvalidIndexMap(&'static str),
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -43,6 +45,7 @@ impl fmt::Display for Error {
                 write!(f, "Reference to non-existing name at position {idx}")
             }
             Error::InvalidScopes(reason) => write!(f, "Invalid scopes or ranges: {reason}"),
+            Error::InvalidIndexMap(reason) => write!(f, "Invalid index map: {reason}"),
         }
     }
 }
@@ -107,6 +110,7 @@ mod tests {
             Error::InvalidScopes("empty item").to_string(),
             "Invalid scopes or ranges: empty item"
         );
+        assert_eq!(Error::InvalidIndexMap("unsorted").to_string(), "Invalid index map: unsorted");
     }
 
     #[test]
