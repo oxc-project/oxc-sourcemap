@@ -17,10 +17,12 @@ pub struct Token {
 
 impl Token {
     /// Create an unmapped token at the generated position.
+    #[inline]
     pub fn unmapped(dst_line: u32, dst_col: u32) -> Self {
         Self::new(dst_line, dst_col, 0, 0, None, None)
     }
 
+    #[inline]
     pub fn new(
         dst_line: u32,
         dst_col: u32,

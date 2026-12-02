@@ -305,6 +305,7 @@ impl<'a> SourceMap<'a> {
         self.source_contents.iter().map(Option::as_deref)
     }
 
+    #[inline]
     pub fn get_token(&self, index: u32) -> Option<Token> {
         self.tokens.get(index as usize).copied()
     }
@@ -314,6 +315,7 @@ impl<'a> SourceMap<'a> {
     }
 
     /// Get raw tokens.
+    #[inline]
     pub fn get_tokens(&self) -> impl ExactSizeIterator<Item = Token> {
         self.tokens.iter().copied()
     }

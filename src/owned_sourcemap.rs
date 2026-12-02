@@ -194,10 +194,12 @@ impl OwnedSourceMap {
         self.inner.get_source_and_content(id)
     }
 
+    #[inline]
     pub fn get_token(&self, index: u32) -> Option<Token> {
         self.inner.get_token(index)
     }
 
+    #[inline]
     pub fn get_tokens(&self) -> impl ExactSizeIterator<Item = Token> {
         self.inner.get_tokens()
     }
