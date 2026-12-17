@@ -88,7 +88,7 @@ serde_json = { version = "1" }
 napi-build = { version = "2", optional = true }
 
 [dev-dependencies]
-criterion2 = { version = "3.0.4", default-features = false }
+criterion2 = { version = "3.2.0", default-features = false }
 insta = { version = "1.48.0", features = ["glob"] }
 
 [features]
