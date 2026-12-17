@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- *(benchmark)* count instructions with Seabed ([#548](https://github.com/oxc-project/oxc-sourcemap/pull/548))
+- _(benchmark)_ count instructions with Seabed ([#548](https://github.com/oxc-project/oxc-sourcemap/pull/548))
 
 ## [11.0.0](https://github.com/oxc-project/oxc-sourcemap/compare/v10.0.1...v11.0.0) - 2026-12-01
 
