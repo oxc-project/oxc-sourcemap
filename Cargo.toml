@@ -94,7 +94,6 @@ insta = { version = "1.48.0", features = ["glob"] }
 [features]
 default = []
 napi = ["dep:napi", "dep:napi-derive", "dep:napi-build"]
-codspeed = ["criterion2/codspeed"]
 
 [profile.bench]
 lto = true
