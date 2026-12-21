@@ -62,12 +62,14 @@ function edit() {
 const s = edit();
 const output = s.toString();
 writeFileSync(join(dir, 'output.mjs'), output);
-for (const [name, hires] of [
-  ['range', 'experimental-range'],
-  ['hires', true],
-  ['boundary', 'boundary'],
-  ['lowres', false],
-]) {
+for (
+  const [name, hires] of [
+    ['range', 'experimental-range'],
+    ['hires', true],
+    ['boundary', 'boundary'],
+    ['lowres', false],
+  ]
+) {
   const map = edit().generateMap({ hires, source: 'input.mjs', file: 'output.mjs', includeContent: true });
   writeFileSync(join(dir, `output.${name}.map`), map.toString());
 }
@@ -91,7 +93,7 @@ function random(seed) {
 /** Lines of `[column, 0, line, column]` segments, `counts[i]` on line `i`. */
 function segments(counts) {
   let column = 0;
-  return counts.map((count, line) => Array.from({ length: count }, (_, i) => [i * 2, 0, line, (column += 2)]));
+  return counts.map((count, line) => Array.from({ length: count }, (_, i) => [i * 2, 0, line, column += 2]));
 }
 
 const cases = [];

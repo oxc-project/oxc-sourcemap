@@ -148,7 +148,10 @@ function stripTypes() {
         break;
     }
     // `a?: T` parameters and class members: remove the `?`.
-    if (node.optional && (node.type === 'Identifier' || node.type === 'PropertyDefinition') && parent?.type !== 'MemberExpression') {
+    if (
+      node.optional && (node.type === 'Identifier' || node.type === 'PropertyDefinition') &&
+      parent?.type !== 'MemberExpression'
+    ) {
       const key = node.type === 'Identifier' ? node : node.key;
       const at = source.indexOf('?', key.end ?? key.start + (key.name?.length ?? 0));
       if (at >= 0 && at < node.end) remove(at, at + 1);
@@ -247,6 +250,8 @@ console.log('| scenario | hires | segments | `mappings` | `rangeMappings` | JSON
 console.log('| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |');
 for (const row of rows) {
   console.log(
-    `| ${row.scenario} | ${row.mode} | ${row.segments} | ${kib(row.mappings)} | ${kib(row.rangeMappings)} | ${kib(row.json)} | ${kib(row.gzip)} | ${kib(row.brotli)} |`,
+    `| ${row.scenario} | ${row.mode} | ${row.segments} | ${kib(row.mappings)} | ${kib(row.rangeMappings)} | ${
+      kib(row.json)
+    } | ${kib(row.gzip)} | ${kib(row.brotli)} |`,
   );
 }
