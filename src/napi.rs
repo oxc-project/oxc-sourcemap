@@ -19,6 +19,7 @@ use napi_derive::napi;
 //  ignoreList?: number[];
 //  scopes?: (string | null)[];
 //  ranges?: string[];
+//  rangeMappings?: string;
 // }
 // ```
 #[napi(object, object_from_js = false)]
@@ -38,6 +39,9 @@ pub struct SourceMap {
     pub scopes: Option<Vec<Option<String>>>,
     /// Encoded generated ranges, one entry per segment (ECMA-426 Scopes proposal).
     pub ranges: Option<Vec<String>>,
+    /// Encoded range mappings (ECMA-426 Range Mappings proposal).
+    #[napi(js_name = "rangeMappings")]
+    pub range_mappings: Option<String>,
 }
 
 // `SourceMap` and `crate::JSONSourceMap` read JS objects by hand so that `scopes` and `ranges` of
@@ -61,6 +65,7 @@ impl FromNapiValue for SourceMap {
             ignore_list: object.optional("ignoreList")?,
             scopes: object.scopes()?,
             ranges: object.ranges()?,
+            range_mappings: object.optional("rangeMappings")?,
         })
     }
 }
@@ -86,6 +91,7 @@ impl FromNapiValue for crate::JSONSourceMap {
             ignore_list: object.optional("ignoreList")?,
             scopes: object.scopes()?,
             ranges: object.ranges()?,
+            range_mappings: object.optional("rangeMappings")?,
         })
     }
 }
@@ -169,6 +175,7 @@ impl From<crate::SourceMap<'_>> for SourceMap {
             ignore_list: json.ignore_list,
             scopes: json.scopes,
             ranges: json.ranges,
+            range_mappings: json.range_mappings,
         }
     }
 }

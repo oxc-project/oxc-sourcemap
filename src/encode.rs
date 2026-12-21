@@ -7,14 +7,12 @@ use json_escape_simd::escape_into;
 use crate::{JSONSourceMap, SourceMap, Token, token::TokenChunk};
 
 pub fn encode(sourcemap: &SourceMap<'_>) -> JSONSourceMap {
+    let mut mappings = String::with_capacity(estimate_mappings_length(sourcemap));
+    serialize_sourcemap_mappings(sourcemap, &mut mappings);
     JSONSourceMap {
         version: 3,
         file: sourcemap.get_file().map(ToString::to_string),
-        mappings: {
-            let mut mappings = String::with_capacity(estimate_mappings_length(sourcemap));
-            serialize_sourcemap_mappings(sourcemap, &mut mappings);
-            mappings
-        },
+        mappings,
         source_root: sourcemap.get_source_root().map(ToString::to_string),
         sources: sourcemap.get_sources().map(|source| source.map(str::to_owned)).collect(),
         sources_content: sourcemap.source_contents.iter().any(Option::is_some).then(|| {
@@ -27,6 +25,9 @@ pub fn encode(sourcemap: &SourceMap<'_>) -> JSONSourceMap {
             .get_encoded_scopes()
             .map(|scopes| scopes.map(|scope| scope.map(str::to_owned)).collect()),
         ranges: sourcemap.get_encoded_ranges().map(|ranges| ranges.map(str::to_owned).collect()),
+        range_mappings: sourcemap
+            .has_range_mappings
+            .then(|| encode_range_mappings(&sourcemap.tokens)),
     }
 }
 
@@ -179,6 +180,13 @@ pub fn encode_to_string(sourcemap: &SourceMap<'_>) -> String {
     serialize_sourcemap_mappings(sourcemap, &mut contents);
     contents.push("\"");
 
+    // Range mapping data is base64 and `;`, which never needs escaping.
+    if sourcemap.has_range_mappings {
+        contents.push(",\"rangeMappings\":\"");
+        contents.push(&encode_range_mappings(&sourcemap.tokens));
+        contents.push("\"");
+    }
+
     if let Some(debug_id) = sourcemap.get_debug_id() {
         contents.push(",\"debugId\":");
         contents.push_json_str(debug_id);
@@ -216,6 +224,53 @@ fn estimate_escaped_strings_len(total_string_bytes: usize) -> usize {
     worst_case.min(typical)
 }
 
+/// Encode the `rangeMappings` field for `tokens`, in the order `mappings` lists them.
+///
+/// Each generated line, separated by `;`, lists the indices of its range mappings among the
+/// line's mappings as unsigned VLQs: the first absolute, each later one relative to the previous.
+/// Lines after the last range mapping are left out.
+fn encode_range_mappings(tokens: &[Token]) -> String {
+    let Some(first) = tokens.iter().position(Token::is_range) else { return String::new() };
+    let mut output = String::new();
+    // The line that `output` has reached, by the `;` written so far.
+    let mut written_line = 0;
+    let mut line = tokens[first].get_dst_line();
+    let mut line_start =
+        tokens[..first].iter().rposition(|t| t.get_dst_line() != line).map_or(0, |i| i + 1);
+    let mut previous_index = None;
+    for (position, token) in tokens.iter().enumerate().skip(first) {
+        if token.get_dst_line() != line {
+            line = token.get_dst_line();
+            line_start = position;
+            previous_index = None;
+        }
+        if !token.is_range() {
+            continue;
+        }
+        for _ in written_line..line {
+            output.push(';');
+        }
+        written_line = line;
+        let index = (position - line_start) as u64;
+        encode_unsigned_vlq(&mut output, index - previous_index.unwrap_or(0));
+        previous_index = Some(index);
+    }
+    output
+}
+
+/// Encode an unsigned base64 VLQ, as `rangeMappings` uses.
+fn encode_unsigned_vlq(output: &mut String, mut value: u64) {
+    loop {
+        let digit = (value & 0b1_1111) as usize;
+        value >>= 5;
+        let digit = if value == 0 { digit } else { digit | 0b10_0000 };
+        output.push(B64_CHARS.0[digit] as char);
+        if value == 0 {
+            return;
+        }
+    }
+}
+
 fn estimate_mappings_length(sourcemap: &SourceMap<'_>) -> usize {
     // Twelve bytes per token is a heuristic, not an upper bound. Generated line
     // breaks contribute once across the whole map, regardless of chunk boundaries.
@@ -223,12 +278,17 @@ fn estimate_mappings_length(sourcemap: &SourceMap<'_>) -> usize {
 }
 
 fn serialize_sourcemap_mappings(sm: &SourceMap<'_>, output: &mut String) {
-    if let Some(token_chunks) = sm.token_chunks.as_ref() {
-        token_chunks.iter().for_each(|token_chunk| {
-            serialize_mappings(&sm.tokens, token_chunk, output);
-        })
+    // Maps without range mappings take a path that never reads the range flag of a token, which
+    // would slow down encoding by several percent.
+    let serialize = if sm.has_range_mappings {
+        serialize_mappings::<true>
     } else {
-        serialize_mappings(
+        serialize_mappings::<false>
+    };
+    if let Some(token_chunks) = sm.token_chunks.as_ref() {
+        token_chunks.iter().for_each(|token_chunk| serialize(&sm.tokens, token_chunk, output));
+    } else {
+        serialize(
             &sm.tokens,
             &TokenChunk::new(0, sm.tokens.len() as u32, 0, 0, 0, 0, 0, 0),
             output,
@@ -239,7 +299,12 @@ fn serialize_sourcemap_mappings(sm: &SourceMap<'_>, output: &mut String) {
 // Max length of a single VLQ encoding
 const MAX_VLQ_BYTES: usize = 7;
 
-fn serialize_mappings(tokens: &[Token], token_chunk: &TokenChunk, output: &mut String) {
+/// `RANGES` is whether any token may be a range mapping.
+fn serialize_mappings<const RANGES: bool>(
+    tokens: &[Token],
+    token_chunk: &TokenChunk,
+    output: &mut String,
+) {
     let TokenChunk {
         start,
         end,
@@ -296,7 +361,9 @@ fn serialize_mappings(tokens: &[Token], token_chunk: &TokenChunk, output: &mut S
             }
         }
 
-        if let Some(source_id) = token.get_source_id() {
+        let source_id =
+            if RANGES { token.get_source_id() } else { token.get_source_id_of_regular() };
+        if let Some(source_id) = source_id {
             // The dominant segment shape in real bundler output is 4 or 5
             // single-digit VLQ fields (small deltas). Transform all field
             // deltas up front so that shape can be detected with one test and

@@ -74,3 +74,32 @@ fn source_view_token_without_ids() {
     assert_eq!(token.get_source_content(), None);
     assert_eq!(token.get_source_and_content(), None);
 }
+
+#[test]
+fn range_mapping_flag() {
+    let token = Token::new(2, 4, 10, 6, Some(3), Some(1));
+    let range = token.with_range(true);
+    assert!(!token.is_range());
+    assert!(range.is_range());
+    // The flag does not change the other fields.
+    assert_eq!(range.get_source_id(), Some(3));
+    assert_eq!(range.get_name_id(), Some(1));
+    assert_eq!((range.get_dst_line(), range.get_dst_col()), (2, 4));
+    assert_ne!(range, token);
+    assert_eq!(range.with_range(false), token);
+    // Only a mapping with an original position can be a range mapping.
+    assert!(!Token::unmapped(0, 0).with_range(true).is_range());
+}
+
+#[test]
+fn range_mapping_src_position_at() {
+    let range = Token::new(2, 4, 10, 6, Some(0), None).with_range(true);
+    // On the range's line, the original column advances with the generated column.
+    assert_eq!(range.src_position_at(2, 4), (10, 6));
+    assert_eq!(range.src_position_at(2, 9), (10, 11));
+    // On later lines, the original line advances and the column is the generated column.
+    assert_eq!(range.src_position_at(3, 0), (11, 0));
+    assert_eq!(range.src_position_at(4, 3), (12, 3));
+    // A regular mapping maps every position it covers to its original position.
+    assert_eq!(range.with_range(false).src_position_at(4, 3), (10, 6));
+}

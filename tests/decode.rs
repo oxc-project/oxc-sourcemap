@@ -521,3 +521,69 @@ fn decode_index_map_errors() {
     // `JSONSourceMap` cannot represent an index map.
     assert!(serde_json::from_str::<JSONSourceMap>(r#"{"version":3,"sections":[]}"#).is_err());
 }
+
+// ---------- range mappings ----------
+
+fn map_with_range_mappings(mappings: &str, range_mappings: &str) -> String {
+    format!(
+        r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{mappings}","rangeMappings":"{range_mappings}"}}"#
+    )
+}
+
+#[test]
+fn decode_range_mappings_errors() {
+    for (mappings, range_mappings) in [
+        ("AAAA", "B"),       // past the mappings of the line
+        ("AAAA", ";A"),      // a line without mappings
+        ("A,CAAA", "A"),     // a mapping without an original position
+        ("AAAA,CAAC", "AA"), // a relative index of 0
+    ] {
+        let json = map_with_range_mappings(mappings, range_mappings);
+        let result = SourceMap::from_json_string(&json);
+        assert!(matches!(result, Err(Error::InvalidRangeMappings(_))), "{json}");
+    }
+    for range_mappings in ["%", "g", "//////B"] {
+        let json = map_with_range_mappings("AAAA", range_mappings);
+        assert!(SourceMap::from_json_string(&json).is_err(), "{json}");
+    }
+}
+
+/// Range mapping indices count a line's mappings in encoded order, before decoding sorts them.
+#[test]
+fn decode_range_mappings_before_sorting() {
+    // Generated columns 4 then 0; the first mapping (column 4) is the range mapping.
+    let json = map_with_range_mappings("IAAI,JAAJ", "A");
+    let map = SourceMap::from_json_string(&json).unwrap();
+    let tokens: Vec<_> = map.get_tokens().map(|t| (t.get_dst_col(), t.is_range())).collect();
+    assert_eq!(tokens, [(0, false), (4, true)]);
+}
+
+#[test]
+fn decode_range_mappings_json_source_map() {
+    let json: JSONSourceMap =
+        serde_json::from_str(&map_with_range_mappings("AAAA,EAAE", "B")).unwrap();
+    assert_eq!(json.range_mappings.as_deref(), Some("B"));
+    let map = SourceMap::from_json(json).unwrap();
+    assert_eq!(map.get_tokens().map(|t| t.is_range()).collect::<Vec<_>>(), [false, true]);
+}
+
+/// The sections of an index map keep their range mappings, re-indexed when a section starts on
+/// the same line as another section's mappings.
+#[test]
+fn decode_index_map_range_mappings() {
+    let json = format!(
+        r#"{{"version":3,"sections":[
+            {{"offset":{{"line":0,"column":0}},"map":{}}},
+            {{"offset":{{"line":0,"column":10}},"map":{}}}
+        ]}}"#,
+        map_with_range_mappings("AAAA,EAAE", "B"),
+        map_with_range_mappings("AAAA", "A"),
+    );
+    let map = SourceMap::from_json_string(&json).unwrap();
+    let tokens: Vec<_> = map.get_tokens().map(|t| (t.get_dst_col(), t.is_range())).collect();
+    assert_eq!(tokens, [(0, false), (2, true), (10, true)]);
+    assert_eq!(map.to_json().range_mappings.as_deref(), Some("BB"));
+
+    let top_level = r#"{"version":3,"rangeMappings":"A","sections":[]}"#;
+    assert!(matches!(SourceMap::from_json_string(top_level), Err(Error::InvalidIndexMap(_))));
+}

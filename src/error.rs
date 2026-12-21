@@ -22,6 +22,8 @@ pub enum Error {
     InvalidScopes(&'static str),
     /// the sections of an index map are malformed
     InvalidIndexMap(&'static str),
+    /// the `rangeMappings` field is malformed or refers to a missing or unmapped mapping
+    InvalidRangeMappings(&'static str),
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -46,6 +48,7 @@ impl fmt::Display for Error {
             }
             Error::InvalidScopes(reason) => write!(f, "Invalid scopes or ranges: {reason}"),
             Error::InvalidIndexMap(reason) => write!(f, "Invalid index map: {reason}"),
+            Error::InvalidRangeMappings(reason) => write!(f, "Invalid range mappings: {reason}"),
         }
     }
 }

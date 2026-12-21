@@ -30,6 +30,7 @@ pub struct SourceMapBuilder<'a> {
     pub(crate) token_chunks: Option<Vec<TokenChunk>>,
     pub(crate) scopes: Option<Vec<Option<String>>>,
     pub(crate) ranges: Option<String>,
+    pub(crate) has_range_mappings: bool,
 }
 
 impl<'a> SourceMapBuilder<'a> {
@@ -77,6 +78,25 @@ impl<'a> SourceMapBuilder<'a> {
         self.tokens.push(Token::new(dst_line, dst_col, src_line, src_col, src_id, name_id));
     }
 
+    /// Add a [range mapping](Token::is_range) to `SourceMap::tokens`: the generated code from
+    /// this position up to the next token is the original code from `src_line:src_col`, character
+    /// for character.
+    pub fn add_range_token(
+        &mut self,
+        dst_line: u32,
+        dst_col: u32,
+        src_line: u32,
+        src_col: u32,
+        src_id: u32,
+        name_id: Option<u32>,
+    ) {
+        self.tokens.push(
+            Token::new(dst_line, dst_col, src_line, src_col, Some(src_id), name_id)
+                .with_range(true),
+        );
+        self.has_range_mappings = true;
+    }
+
     /// Set the generated file name. Borrowed for `'a` (no allocation).
     pub fn set_file(&mut self, file: &'a str) {
         self.file = Some(file);
@@ -117,7 +137,7 @@ impl<'a> SourceMapBuilder<'a> {
         if let Some(scopes) = self.scopes.as_mut() {
             scopes.resize(self.sources.len(), None);
         }
-        let mut sourcemap = SourceMap::new(
+        let mut sourcemap = SourceMap::with_range_flag(
             self.file.map(Cow::Borrowed),
             self.names.into_iter().map(Cow::Borrowed).collect(),
             None,
@@ -125,6 +145,7 @@ impl<'a> SourceMapBuilder<'a> {
             self.source_contents.into_iter().map(|content| content.map(Cow::Borrowed)).collect(),
             self.tokens.into_boxed_slice(),
             self.token_chunks,
+            self.has_range_mappings,
         );
         sourcemap.scopes =
             self.scopes.map(|scopes| scopes.into_iter().map(|s| s.map(Cow::Owned)).collect());

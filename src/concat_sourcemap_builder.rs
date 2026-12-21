@@ -41,6 +41,8 @@ pub struct ConcatSourceMapBuilder<'a> {
     /// Scope information of the input maps that have any, joined by `into_sourcemap` when
     /// enabled. Kept encoded so that nothing is decoded when disabled.
     pub(crate) scope_inputs: Vec<ScopeInput<'a>>,
+    /// Whether any input map has range mappings.
+    pub(crate) has_range_mappings: bool,
 }
 
 /// One input map's encoded scope information, with the offsets it was added at.
@@ -119,6 +121,7 @@ impl<'a> ConcatSourceMapBuilder<'a> {
             token_chunks: Vec::with_capacity(token_chunks_len),
             token_chunk_prev_source: (0, 0, 0),
             token_chunk_prev_name_id: 0,
+            has_range_mappings: false,
             scopes_enabled: false,
             scope_inputs: Vec::new(),
         }
@@ -260,6 +263,7 @@ impl<'a> ConcatSourceMapBuilder<'a> {
             sourcemap.sources.len(),
             Offsets { line: line_offset, source: source_offset, name: name_offset },
         );
+        self.has_range_mappings |= sourcemap.has_range_mappings;
         self.add_tokens(&sourcemap.tokens, line_offset, source_offset, name_offset);
     }
 
@@ -275,6 +279,7 @@ impl<'a> ConcatSourceMapBuilder<'a> {
         let source_offset = self.sources.len() as u32;
         let name_offset = self.names.len() as u32;
 
+        self.has_range_mappings |= sourcemap.has_range_mappings;
         let parts = sourcemap.into_parts();
         let (names_len, sources_len) = (parts.names.len(), parts.sources.len());
 
@@ -401,7 +406,7 @@ impl<'a> ConcatSourceMapBuilder<'a> {
         } else {
             (None, None)
         };
-        let mut sourcemap = SourceMap::new(
+        let mut sourcemap = SourceMap::with_range_flag(
             None,
             self.names,
             None,
@@ -409,6 +414,7 @@ impl<'a> ConcatSourceMapBuilder<'a> {
             self.source_contents,
             self.tokens.into_boxed_slice(),
             Some(self.token_chunks),
+            self.has_range_mappings,
         );
         sourcemap.scopes = scopes;
         sourcemap.ranges = ranges;

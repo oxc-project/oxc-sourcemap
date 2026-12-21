@@ -44,13 +44,45 @@ const FORWARD_SCAN: usize = 8;
 #[derive(Debug, Clone)]
 pub struct LookupCursor<'a> {
     lines: Vec<&'a [Token]>,
+    /// All tokens, to find a range mapping that started on an earlier line.
+    tokens: &'a [Token],
+    /// Whether any token is a range mapping. Maps without range mappings skip the search for one
+    /// on an earlier line.
+    has_ranges: bool,
     /// The line and token index of the previous result.
     prev: Option<(u32, usize)>,
 }
 
 impl<'a> LookupCursor<'a> {
     pub(crate) fn new(map: &'a SourceMap<'_>) -> Self {
-        Self { lines: map.generate_lookup_table(), prev: None }
+        Self {
+            lines: map.generate_lookup_table(),
+            tokens: &map.tokens,
+            has_ranges: map.has_range_mappings,
+            prev: None,
+        }
+    }
+
+    /// Lookup the mapping of a generated position, honoring range mappings
+    /// ([Range Mappings proposal](https://github.com/tc39/ecma426/blob/main/proposals/range-mappings.md)).
+    ///
+    /// Finds the token that [`lookup_token`](Self::lookup_token) finds and, if there is none on
+    /// the line, a range mapping that started on an earlier line and covers the position. Returns
+    /// that token moved to `(line, col)`, with the original position that the range maps the
+    /// position to (see [`Token::src_position_at`]). Without range mappings, the result is the
+    /// token from `lookup_token`, moved to `(line, col)`.
+    pub fn lookup_mapping(&mut self, line: u32, col: u32) -> Option<Token> {
+        let token = match self.lookup_token(line, col) {
+            Some(token) => token,
+            None if self.has_ranges => {
+                // The last token before the line, if it is a range mapping, covers every position
+                // up to the line's first token.
+                let line_start = self.tokens.partition_point(|token| token.dst_line < line);
+                *self.tokens[..line_start].last().filter(|token| token.is_range())?
+            }
+            None => return None,
+        };
+        Some(token.moved_to(line, col))
     }
 
     /// Lookup a token by line and column, like [`SourceMap::lookup_token`].

@@ -63,6 +63,10 @@ pub struct JSONSourceMap {
     ///
     /// JSON input that is not a list is ignored.
     pub ranges: Option<Vec<String>>,
+    /// Encoded range mappings, which mark mappings as [range mappings](Token::is_range)
+    /// ([Range Mappings proposal](https://github.com/tc39/ecma426/blob/main/proposals/range-mappings.md)).
+    #[cfg_attr(feature = "napi", napi(js_name = "rangeMappings"))]
+    pub range_mappings: Option<String>,
 }
 
 /// Deserializes a regular source map. An index map (with a `sections` field) is an error, since
@@ -99,6 +103,7 @@ impl<'de> serde::Deserialize<'de> for JSONSourceMap {
                 .0
                 .map(|scopes| scopes.into_iter().map(|scope| scope.map(Cow::into_owned)).collect()),
             ranges: json.ranges.0.map(|ranges| ranges.into_iter().map(Cow::into_owned).collect()),
+            range_mappings: json.range_mappings.map(|s| s.0.into_owned()),
         })
     }
 }
@@ -124,8 +129,14 @@ pub fn decode(json: JSONSourceMap) -> Result<SourceMap<'static>> {
     }
     validate_ignore_list(json.ignore_list.as_deref(), json.sources.len())?;
 
-    let tokens = decode_mapping(&json.mappings, json.names.len(), json.sources.len())?;
+    let (tokens, has_range_mappings) = decode_mapping(
+        &json.mappings,
+        json.range_mappings.as_deref(),
+        json.names.len(),
+        json.sources.len(),
+    )?;
     Ok(SourceMap {
+        has_range_mappings,
         file: json.file.map(Cow::Owned),
         names: json.names.into_iter().map(Cow::Owned).collect(),
         source_root: json.source_root.map(Cow::Owned),
@@ -186,6 +197,9 @@ struct BorrowedJSONSourceMap<'a> {
     scopes: LenientScopes<'a>,
     #[serde(borrow, default)]
     ranges: LenientRanges<'a>,
+    /// A value that is not a string is an error, as in the tc39 test suite.
+    #[serde(borrow)]
+    range_mappings: Option<BorrowedString<'a>>,
     /// The sections of an index map.
     #[serde(borrow)]
     sections: Option<Vec<BorrowedSection<'a>>>,
@@ -398,9 +412,15 @@ fn decode_borrowed(json: BorrowedJSONSourceMap<'_>) -> Result<SourceMap<'_>> {
     let ignore_list = resolve_ignore_list(json.ignore_list, json.x_google_ignore_list)?;
     validate_ignore_list(ignore_list.as_deref(), sources.len())?;
 
-    let tokens = decode_mapping(&mappings.0, json.names.len(), sources.len())?;
+    let (tokens, has_range_mappings) = decode_mapping(
+        &mappings.0,
+        json.range_mappings.as_ref().map(|s| &*s.0),
+        json.names.len(),
+        sources.len(),
+    )?;
 
     Ok(SourceMap {
+        has_range_mappings,
         file: json.file.map(|s| s.0),
         names: json.names.into_iter().map(|s| s.0).collect(),
         source_root: json.source_root.map(|s| s.0),
@@ -428,8 +448,10 @@ fn decode_borrowed(json: BorrowedJSONSourceMap<'_>) -> Result<SourceMap<'_>> {
 /// sources, since the result has a single `sourceRoot`. The sections' original scopes are kept,
 /// but generated ranges are dropped: the Scopes proposal does not define them for index maps.
 fn decode_index_map(json: BorrowedJSONSourceMap<'_>) -> Result<SourceMap<'_>> {
-    if json.mappings.is_some() {
-        return Err(Error::InvalidIndexMap("an index map cannot have a `mappings` field"));
+    if json.mappings.is_some() || json.range_mappings.is_some() {
+        return Err(Error::InvalidIndexMap(
+            "an index map cannot have a `mappings` or `rangeMappings` field",
+        ));
     }
     let mut map = SourceMap {
         file: json.file.map(|s| s.0),
@@ -452,7 +474,9 @@ fn decode_index_map(json: BorrowedJSONSourceMap<'_>) -> Result<SourceMap<'_>> {
             return Err(Error::InvalidIndexMap("sections must be sorted and must not overlap"));
         }
         // Nesting is bounded by `serde_json`'s recursion limit.
-        let section = decode_any(section)?.into_parts();
+        let section = decode_any(section)?;
+        map.has_range_mappings |= section.has_range_mappings;
+        let section = section.into_parts();
         let source_offset = map.sources.len() as u32;
         let name_offset = map.names.len() as u32;
 
@@ -522,10 +546,100 @@ fn validate_ignore_list(ignore_list: Option<&[u32]>, sources_len: usize) -> Resu
     Ok(())
 }
 
+/// Mark the range mappings of the `rangeMappings` field
+/// ([DecodeRangeMappings and UpdateMappingsForRangeMappings](https://tc39.es/ecma426/branch/proposal-range-mappings/))
+/// in `tokens`, which are in encoded order.
+///
+/// Each generated line, separated by `;`, lists the indices of its range mappings among the
+/// line's mappings as unsigned VLQs: the first absolute, each later one relative to the previous
+/// and greater than zero. Every error the spec lets a decoder report is an error here. Returns
+/// whether any mapping is a range mapping.
+fn apply_range_mappings(tokens: &mut [Token], range_mappings: &str) -> Result<bool> {
+    let invalid = |reason| Err(Error::InvalidRangeMappings(reason));
+    let bytes = range_mappings.as_bytes();
+    let mut cursor = 0;
+    let mut line = 0u32;
+    // The index in `tokens` of the first token on `line` or a later line.
+    let mut line_start = 0usize;
+    // The index on `line` of the previous range mapping.
+    let mut previous: Option<u64> = None;
+    let mut has_range_mappings = false;
+    while let Some(&byte) = bytes.get(cursor) {
+        if byte == b';' {
+            line = line.checked_add(1).ok_or(Error::VlqOverflow)?;
+            previous = None;
+            cursor += 1;
+            continue;
+        }
+        let relative = parse_unsigned_vlq(bytes, &mut cursor)?;
+        let index = match previous {
+            Some(_) if relative == 0 => return invalid("a relative index after the first is 0"),
+            Some(previous) => previous + relative,
+            None => relative,
+        };
+        previous = Some(index);
+
+        while tokens.get(line_start).is_some_and(|token| token.dst_line < line) {
+            line_start += 1;
+        }
+        let Some(token) = usize::try_from(index)
+            .ok()
+            .and_then(|index| line_start.checked_add(index))
+            .and_then(|index| tokens.get_mut(index))
+            .filter(|token| token.dst_line == line)
+        else {
+            return invalid("an index is past the mappings of its line");
+        };
+        if token.get_source_id().is_none() {
+            return invalid("a range mapping has no original position");
+        }
+        *token = token.with_range(true);
+        has_range_mappings = true;
+    }
+    Ok(has_range_mappings)
+}
+
+/// Parse an unsigned base64 VLQ, which must be less than 2^32
+/// ([VLQUnsignedValue](https://tc39.es/ecma426/#sec-VLQUnsignedValue)).
+fn parse_unsigned_vlq(bytes: &[u8], cursor: &mut usize) -> Result<u64> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let Some(&byte) = bytes.get(*cursor) else { return Err(Error::VlqLeftover) };
+        let digit = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(Error::VlqInvalidBase64(byte)),
+        };
+        *cursor += 1;
+        value |= u64::from(digit & 0b1_1111) << shift;
+        if value > u64::from(u32::MAX) {
+            return Err(Error::VlqOverflow);
+        }
+        if digit & 0b10_0000 == 0 {
+            return Ok(value);
+        }
+        shift += 5;
+        // Seven digits hold 35 bits; further digits can only overflow or pad with zeros.
+        if shift > 30 {
+            return Err(Error::VlqOverflow);
+        }
+    }
+}
+
 /// Decode the `mappings` field
 /// ([DecodeMappings](https://tc39.es/ecma426/#sec-DecodeMappings)), sorted by generated
-/// position.
-fn decode_mapping(mapping: &str, names_len: usize, sources_len: usize) -> Result<Vec<Token>> {
+/// position, with the range mappings of the `rangeMappings` field marked. Also returns whether
+/// there are any.
+fn decode_mapping(
+    mapping: &str,
+    range_mappings: Option<&str>,
+    names_len: usize,
+    sources_len: usize,
+) -> Result<(Vec<Token>, bool)> {
     let mapping = mapping.as_bytes();
 
     let mut tokens: Vec<Token> = Vec::with_capacity(estimate_token_capacity(mapping));
@@ -626,12 +740,19 @@ fn decode_mapping(mapping: &str, names_len: usize, sources_len: usize) -> Result
         }
     }
 
+    // Range mapping indices count the mappings of a line in their encoded order, so they are
+    // applied before sorting, as in the spec's DecodeSourceMap.
+    let has_range_mappings = match range_mappings {
+        Some(range_mappings) => apply_range_mappings(&mut tokens, range_mappings)?,
+        None => false,
+    };
+
     // The spec sorts mappings by generated position. Lines are already in order, and the sort is
     // stable, so mappings at the same position keep their order.
     if column_deltas < 0 {
         tokens.sort_by_key(|token| (token.dst_line, token.dst_col));
     }
-    Ok(tokens)
+    Ok((tokens, has_range_mappings))
 }
 
 /// Fast path for the dominant sourcemap segment shapes: a 4- or 5-field

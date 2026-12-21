@@ -106,3 +106,44 @@ fn owned_source_map_compose_delegates_to_source_map() {
     assert_eq!(composed.get_file(), Some("out.js"));
     assert_eq!(composed.get_source(0), Some("original.js"));
 }
+
+// ---------- range mappings ----------
+
+/// Composing oxc-minify's map of magic-string output with magic-string's
+/// `hires: "experimental-range"` map traces every mapping as precisely as composing it with the
+/// `hires: true` map, which has a mapping per character. Ignoring the range mappings, or using the
+/// `hires: false` map, loses precision.
+#[test]
+fn compose_through_range_mappings() {
+    let map = |json| SourceMap::from_json_string(json).unwrap();
+    let minified = || map(include_str!("fixtures/range_mappings/magic_string/minified.map"));
+    let range_json = include_str!("fixtures/range_mappings/magic_string/output.range.map");
+    let range = map(range_json);
+    let hires = map(include_str!("fixtures/range_mappings/magic_string/output.hires.map"));
+    let lowres = map(include_str!("fixtures/range_mappings/magic_string/output.lowres.map"));
+    let mut without_ranges: serde_json::Value = serde_json::from_str(range_json).unwrap();
+    without_ranges.as_object_mut().unwrap().remove("rangeMappings");
+    let without_ranges = without_ranges.to_string();
+    let without_ranges = SourceMap::from_json_string(&without_ranges).unwrap();
+
+    let tokens = |map: SourceMap<'_>| map.get_tokens().collect::<Vec<_>>();
+    let expected = tokens(minified().compose(hires));
+    assert_eq!(tokens(minified().compose(range)), expected);
+    assert_ne!(tokens(minified().compose(without_ranges)), expected);
+    assert_ne!(tokens(minified().compose(lowres)), expected);
+}
+
+#[test]
+fn compose_output_has_no_range_mappings() {
+    let mut input = SourceMapBuilder::default();
+    let source = input.add_source_and_content("a.js", "");
+    input.add_range_token(0, 0, 0, 0, source, None);
+    let mut generated = SourceMapBuilder::default();
+    let intermediate = generated.add_source_and_content("b.js", "");
+    generated.add_range_token(0, 0, 0, 3, intermediate, None);
+    let composed = generated.into_sourcemap().compose(input.into_sourcemap());
+    let token = composed.get_token(0).unwrap();
+    assert_eq!((token.get_src_line(), token.get_src_col()), (0, 3));
+    assert!(!token.is_range());
+    assert_eq!(composed.to_json().range_mappings, None);
+}
