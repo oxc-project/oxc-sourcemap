@@ -4,6 +4,11 @@ use crate::SourceMap;
 /// Used when a token doesn't have an associated source file or name.
 pub(crate) const INVALID_ID: u32 = u32::MAX;
 
+/// Marks a [range mapping](Token::is_range) in the high bit of `Token::source_id`, so the flag
+/// costs no memory. Source ids stay below `RANGE_BIT - 1`, and a range mapping always has a source,
+/// so a flagged id is never `INVALID_ID`.
+const RANGE_BIT: u32 = 1 << 31;
+
 /// The `Token` is used to generate vlq `mappings`.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct Token {
@@ -29,6 +34,7 @@ impl Token {
         source_id: Option<u32>,
         name_id: Option<u32>,
     ) -> Self {
+        debug_assert!(source_id.is_none_or(|id| id < RANGE_BIT - 1), "source id out of range");
         Self {
             dst_line,
             dst_col,
@@ -39,10 +45,64 @@ impl Token {
         }
     }
 
+    /// Returns this token as a [range mapping](Self::is_range), or as a regular mapping when
+    /// `is_range` is `false`. A token without a source cannot be a range mapping, so it is
+    /// returned unchanged.
+    #[must_use]
+    #[inline]
+    pub fn with_range(self, is_range: bool) -> Self {
+        if self.source_id == INVALID_ID {
+            return self;
+        }
+        let source_id =
+            if is_range { self.source_id | RANGE_BIT } else { self.source_id & !RANGE_BIT };
+        Self { source_id, ..self }
+    }
+
+    /// Whether this token is a range mapping
+    /// ([Range Mappings proposal](https://github.com/tc39/ecma426/blob/main/proposals/range-mappings.md)):
+    /// every generated position from this token up to the next token maps to the original
+    /// position offset by the same distance, rather than to this token's original position.
+    #[inline]
+    pub fn is_range(&self) -> bool {
+        self.source_id != INVALID_ID && self.source_id & RANGE_BIT != 0
+    }
+
+    /// The original `(line, column)` of the generated position `(dst_line, dst_col)`, which must
+    /// be at or after this token and before the next one.
+    ///
+    /// For a regular mapping, this is the token's original position. For a range mapping, on the
+    /// token's own line the original column advances with the generated column; on a later line,
+    /// the original line advances by the same number of lines and the column is the generated
+    /// column, since text copied verbatim restarts at column 0 after a newline on both sides.
+    /// This follows <https://github.com/tc39/ecma426/pull/297> and the tc39 test
+    /// `rangeMappingsNewline`, rather than the draft spec text, which keeps the range's original
+    /// column on later lines.
+    #[inline]
+    pub fn src_position_at(&self, dst_line: u32, dst_col: u32) -> (u32, u32) {
+        if !self.is_range() {
+            return (self.src_line, self.src_col);
+        }
+        let line_delta = dst_line.saturating_sub(self.dst_line);
+        if line_delta == 0 {
+            (self.src_line, self.src_col.saturating_add(dst_col.saturating_sub(self.dst_col)))
+        } else {
+            (self.src_line.saturating_add(line_delta), dst_col)
+        }
+    }
+
     /// Translate this token for a concatenated source map: shift the generated line by
     /// `line_offset` and renumber the source/name ids by `source_offset` / `name_offset`,
     /// preserving the missing-id sentinel. Operates on the raw ids so there is no `Option`
     /// round-trip in the concat hot loop.
+    /// This token moved to the generated position `(dst_line, dst_col)` that it covers, with the
+    /// original position that it maps that position to.
+    #[inline]
+    pub(crate) fn moved_to(self, dst_line: u32, dst_col: u32) -> Self {
+        let (src_line, src_col) = self.src_position_at(dst_line, dst_col);
+        Self { dst_line, dst_col, src_line, src_col, ..self }
+    }
+
     #[inline]
     pub(crate) fn translated(self, line_offset: u32, source_offset: u32, name_offset: u32) -> Self {
         let shift = |id: u32, offset: u32| if id == INVALID_ID { INVALID_ID } else { id + offset };
@@ -99,9 +159,17 @@ impl Token {
         if self.name_id == INVALID_ID { None } else { Some(self.name_id) }
     }
 
+    /// The source id, for a token known not to be a range mapping: without masking out the range
+    /// flag, which measurably slows down encoding.
+    #[inline]
+    pub(crate) fn get_source_id_of_regular(&self) -> Option<u32> {
+        debug_assert!(!self.is_range());
+        if self.source_id == INVALID_ID { None } else { Some(self.source_id) }
+    }
+
     #[inline]
     pub fn get_source_id(&self) -> Option<u32> {
-        if self.source_id == INVALID_ID { None } else { Some(self.source_id) }
+        if self.source_id == INVALID_ID { None } else { Some(self.source_id & !RANGE_BIT) }
     }
 }
 
