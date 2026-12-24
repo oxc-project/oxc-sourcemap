@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.0.1](https://github.com/oxc-project/oxc-sourcemap/compare/v11.0.0...v11.0.1) - 2026-12-24
+
+### Other
+
+- *(deps)* update napi ([#553](https://github.com/oxc-project/oxc-sourcemap/pull/553))
+- *(benchmark)* replace CodSpeed with Seabed's Valgrind cycle estimates ([#550](https://github.com/oxc-project/oxc-sourcemap/pull/550))
+- *(benchmark)* count instructions with Seabed ([#548](https://github.com/oxc-project/oxc-sourcemap/pull/548))
+
 ## [11.0.0](https://github.com/oxc-project/oxc-sourcemap/compare/v10.0.1...v11.0.0) - 2026-12-01
 
 ### Added
