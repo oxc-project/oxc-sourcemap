@@ -347,11 +347,13 @@ impl<'a> SourceMap<'a> {
         let mut table = vec![&self.tokens[..0]; last_token.dst_line as usize + 1];
         let mut start = 0;
         let mut line = 0;
-        for (idx, token) in self.tokens.iter().enumerate() {
-            if token.dst_line != line {
+        // The range proves idx is in bounds for the slice below, saving a check per line.
+        for idx in 0..self.tokens.len() {
+            let next_line = self.tokens[idx].dst_line;
+            if next_line != line {
                 table[line as usize] = &self.tokens[start..idx];
                 start = idx;
-                line = token.dst_line;
+                line = next_line;
             }
         }
         table[line as usize] = &self.tokens[start..];
