@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [11.0.1](https://github.com/oxc-project/oxc-sourcemap/compare/v11.0.0...v11.0.1) - 2027-01-01
+
+### Other
+
+- avoid a bounds check per line in generate_lookup_table ([#558](https://github.com/oxc-project/oxc-sourcemap/pull/558))
+- *(deps)* update rust crate rustc-hash to v2.1.5 ([#556](https://github.com/oxc-project/oxc-sourcemap/pull/556))
+- *(deps)* update napi ([#553](https://github.com/oxc-project/oxc-sourcemap/pull/553))
+- *(benchmark)* replace CodSpeed with Seabed's Valgrind cycle estimates ([#550](https://github.com/oxc-project/oxc-sourcemap/pull/550))
+- *(benchmark)* count instructions with Seabed ([#548](https://github.com/oxc-project/oxc-sourcemap/pull/548))
+
 ## [11.0.0](https://github.com/oxc-project/oxc-sourcemap/compare/v10.0.1...v11.0.0) - 2026-12-01
 
 ### Added
