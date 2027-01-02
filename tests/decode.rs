@@ -587,3 +587,39 @@ fn decode_index_map_range_mappings() {
     let top_level = r#"{"version":3,"rangeMappings":"A","sections":[]}"#;
     assert!(matches!(SourceMap::from_json_string(top_level), Err(Error::InvalidIndexMap(_))));
 }
+
+/// The index VLQs may be padded with any number of zero digits, like those of `mappings`.
+#[test]
+fn decode_range_mappings_zero_padded() {
+    for (range_mappings, expected) in
+        [("gggggggA", [true, false]), ("hggggggggA", [false, true]), ("gAhgggggggA", [true, true])]
+    {
+        let json = map_with_range_mappings("AAAA,EAAE", range_mappings);
+        let map = SourceMap::from_json_string(&json).unwrap();
+        assert_eq!(map.get_tokens().map(|t| t.is_range()).collect::<Vec<_>>(), expected, "{json}");
+    }
+    for range_mappings in ["ggggggE", "gggggggB", "ggggggggggB"] {
+        let json = map_with_range_mappings("AAAA,EAAE", range_mappings);
+        assert!(matches!(SourceMap::from_json_string(&json), Err(Error::VlqOverflow)), "{json}");
+    }
+    let unterminated = map_with_range_mappings("AAAA,EAAE", "gggggggg");
+    assert!(matches!(SourceMap::from_json_string(&unterminated), Err(Error::VlqLeftover)));
+}
+
+/// `null` is the same as a missing field. Any other value that is not a string is an error.
+#[test]
+fn decode_range_mappings_null() {
+    let json = |value| {
+        format!(
+            r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"AAAA","rangeMappings":{value}}}"#
+        )
+    };
+    let null = json("null");
+    let map = SourceMap::from_json_string(&null).unwrap();
+    assert_eq!(map.get_tokens().map(|t| t.is_range()).collect::<Vec<_>>(), [false]);
+    assert_eq!(map.to_json().range_mappings, None);
+    assert_eq!(serde_json::from_str::<JSONSourceMap>(&null).unwrap().range_mappings, None);
+    for value in ["1", "[]", "false"] {
+        assert!(SourceMap::from_json_string(&json(value)).is_err(), "{value}");
+    }
+}

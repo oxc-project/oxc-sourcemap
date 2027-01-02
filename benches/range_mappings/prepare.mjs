@@ -24,7 +24,7 @@
 // * `strip-types`: a TypeScript `<input>` with its TypeScript syntax removed, the motivating example of the
 //   Range Mappings proposal.
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -148,13 +148,15 @@ function stripTypes() {
         break;
     }
     // `a?: T` parameters and class members: remove the `?`.
-    if (
-      node.optional && (node.type === 'Identifier' || node.type === 'PropertyDefinition') &&
-      parent?.type !== 'MemberExpression'
-    ) {
-      const key = node.type === 'Identifier' ? node : node.key;
-      const at = source.indexOf('?', key.end ?? key.start + (key.name?.length ?? 0));
-      if (at >= 0 && at < node.end) remove(at, at + 1);
+    if (node.optional) {
+      let at = -1;
+      if (['Identifier', 'ObjectPattern', 'ArrayPattern'].includes(node.type)) {
+        // The node ends after the type annotation, and the `?` is right before that.
+        at = source.lastIndexOf('?', (node.typeAnnotation?.start ?? node.end) - 1);
+      } else if (node.type === 'PropertyDefinition' || node.type === 'MethodDefinition') {
+        at = source.indexOf('?', node.key.end);
+      }
+      if (at >= node.start && at < node.end) remove(at, at + 1);
     }
     for (const key in node) {
       if (key !== 'type' && key !== 'start' && key !== 'end') walk(node[key], node);
@@ -191,10 +193,14 @@ const kib = (bytes) => `${(bytes / 1024).toFixed(1)} KiB`;
 const rows = [];
 
 for (const [scenario, make] of [['plugin-edits', pluginEdits], ['strip-types', stripTypes]]) {
+  const dir = join(outDir, scenario);
+  // Not every run writes every file, so remove those of an earlier run first: `range_mappings`
+  // would measure them together with the new ones.
+  const outputs = ['output.js', ...modes.map(([mode]) => `output.${mode}.map`), 'minified.map', 'trace-mapping.json'];
+  for (const file of outputs) rmSync(join(dir, file), { force: true });
   const made = make();
   if (made === null) continue;
   const { name, code, edit } = made;
-  const dir = join(outDir, scenario);
   mkdirSync(dir, { recursive: true });
 
   let output;

@@ -197,7 +197,8 @@ struct BorrowedJSONSourceMap<'a> {
     scopes: LenientScopes<'a>,
     #[serde(borrow, default)]
     ranges: LenientRanges<'a>,
-    /// A value that is not a string is an error, as in the tc39 test suite.
+    /// `null` is the same as a missing field, as for the other optional fields. Any other value
+    /// that is not a string is an error, as in the tc39 test suite.
     #[serde(borrow)]
     range_mappings: Option<BorrowedString<'a>>,
     /// The sections of an index map.
@@ -600,7 +601,8 @@ fn apply_range_mappings(tokens: &mut [Token], range_mappings: &str) -> Result<bo
 }
 
 /// Parse an unsigned base64 VLQ, which must be less than 2^32
-/// ([VLQUnsignedValue](https://tc39.es/ecma426/#sec-VLQUnsignedValue)).
+/// ([VLQUnsignedValue](https://tc39.es/ecma426/#sec-VLQUnsignedValue)). As in [`next_vlq`], it may
+/// have any number of digits, padded with zeros.
 fn parse_unsigned_vlq(bytes: &[u8], cursor: &mut usize) -> Result<u64> {
     let mut value = 0u64;
     let mut shift = 0u32;
@@ -615,17 +617,19 @@ fn parse_unsigned_vlq(bytes: &[u8], cursor: &mut usize) -> Result<u64> {
             _ => return Err(Error::VlqInvalidBase64(byte)),
         };
         *cursor += 1;
-        value |= u64::from(digit & 0b1_1111) << shift;
+        let payload = u64::from(digit & 0b1_1111);
+        // Seven digits hold 35 bits, so any further digit must be zero.
+        if shift <= 30 {
+            value |= payload << shift;
+            shift += 5;
+        } else if payload != 0 {
+            return Err(Error::VlqOverflow);
+        }
         if value > u64::from(u32::MAX) {
             return Err(Error::VlqOverflow);
         }
         if digit & 0b10_0000 == 0 {
             return Ok(value);
-        }
-        shift += 5;
-        // Seven digits hold 35 bits; further digits can only overflow or pad with zeros.
-        if shift > 30 {
-            return Err(Error::VlqOverflow);
         }
     }
 }

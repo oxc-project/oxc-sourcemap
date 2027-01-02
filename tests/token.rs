@@ -103,3 +103,20 @@ fn range_mapping_src_position_at() {
     // A regular mapping maps every position it covers to its original position.
     assert_eq!(range.with_range(false).src_position_at(4, 3), (10, 6));
 }
+
+/// Source ids that do not fit next to the range flag are missing ids, not other sources or range
+/// mappings.
+#[test]
+fn source_id_out_of_range() {
+    const MAX: u32 = (1 << 31) - 2;
+    let token = Token::new(0, 0, 0, 0, Some(MAX), None);
+    assert_eq!((token.get_source_id(), token.is_range()), (Some(MAX), false));
+    let range = token.with_range(true);
+    assert_eq!((range.get_source_id(), range.is_range()), (Some(MAX), true));
+
+    for id in [MAX + 1, 1 << 31, (1 << 31) + 1, u32::MAX] {
+        let token = Token::new(0, 0, 0, 0, Some(id), None);
+        assert_eq!((token.get_source_id(), token.is_range()), (None, false), "{id}");
+        assert!(!token.with_range(true).is_range(), "{id}");
+    }
+}

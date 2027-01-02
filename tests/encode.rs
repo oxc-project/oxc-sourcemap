@@ -1,5 +1,5 @@
 use json_escape_simd::escape;
-use oxc_sourcemap::{SourceMap, Token};
+use oxc_sourcemap::{SourceMap, Token, TokenChunk};
 
 /// Strings longer than this are escaped in chunks. Mirrors `ESCAPE_CHUNK_LEN` in `src/encode.rs`.
 const ESCAPE_CHUNK_LEN: usize = 16 * 1024;
@@ -547,4 +547,52 @@ fn range_mappings_omitted_without_range_mappings() {
     .unwrap();
     assert_eq!(map.to_json().range_mappings, None);
     assert!(!map.to_json_string().contains("rangeMappings"));
+}
+
+/// `rangeMappings` lists the lines and indices of `mappings`, which leaves out the tokens that are
+/// in no token chunk.
+#[test]
+fn range_mappings_follow_token_chunks() {
+    let token = |line, col| Token::new(line, col, line, col, Some(0), None);
+    let tokens = [
+        token(0, 0),
+        token(0, 2).with_range(true), // in no chunk
+        token(0, 4),
+        token(0, 6).with_range(true),
+        token(1, 0).with_range(true), // in no chunk
+        token(3, 0),
+        token(3, 2).with_range(true),
+    ];
+    let encode = |token_chunks| {
+        let map = SourceMap::new(
+            None,
+            vec![],
+            None,
+            vec![Some("a.js".into())],
+            vec![],
+            tokens.into(),
+            token_chunks,
+        );
+        let json = map.to_json();
+        let string = map.to_json_string();
+        let value: serde_json::Value = serde_json::from_str(&string).unwrap();
+        assert_eq!(value["rangeMappings"].as_str(), json.range_mappings.as_deref());
+        // The map decodes to the tokens of the chunks.
+        let decoded = SourceMap::from_json_string(&string).unwrap();
+        (json.range_mappings, decoded.get_tokens().collect::<Vec<_>>())
+    };
+
+    assert_eq!(encode(None), (Some("BC;A;;B".to_owned()), tokens.to_vec()));
+
+    let chunks = vec![
+        TokenChunk::new(0, 1, 0, 0, 0, 0, 0, 0),
+        TokenChunk::new(2, 4, 0, 0, 0, 0, 0, 0),
+        TokenChunk::new(5, 7, 0, 6, 0, 6, 0, 0),
+    ];
+    let expected = [tokens[0], tokens[2], tokens[3], tokens[5], tokens[6]];
+    assert_eq!(encode(Some(chunks)), (Some("C;;;B".to_owned()), expected.to_vec()));
+
+    // No range mapping is in a chunk.
+    let chunks = vec![TokenChunk::new(0, 1, 0, 0, 0, 0, 0, 0)];
+    assert_eq!(encode(Some(chunks)), (None, vec![tokens[0]]));
 }

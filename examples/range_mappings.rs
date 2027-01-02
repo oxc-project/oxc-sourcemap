@@ -106,13 +106,14 @@ fn report(dir: &Path) {
         .into_iter()
         .filter_map(|mode| Some((mode.to_owned(), read(&format!("output.{mode}.map"))?)))
         .collect();
+    // The ground truth, when the directory has it.
+    let hires_json = read("output.hires.map");
     variants.push(("range, ignored".to_owned(), without_range_mappings(&range_json)));
 
     let minified = read("minified.map");
     let minified = minified.as_deref().map(|json| SourceMap::from_json_string(json).unwrap());
-    let expected = minified.as_ref().map(|minified| {
-        let hires = SourceMap::from_json_string(&variants[2].1).unwrap();
-        positions(&minified.clone().compose(hires))
+    let expected = minified.as_ref().zip(hires_json.as_deref()).map(|(minified, hires)| {
+        positions(&minified.clone().compose(SourceMap::from_json_string(hires).unwrap()))
     });
 
     println!(
@@ -126,14 +127,16 @@ fn report(dir: &Path) {
         let decode = median_time(|| SourceMap::from_json_string(json).unwrap());
         let encode = median_time(|| map.to_json_string());
         let ranges = map.get_tokens().filter(Token::is_range).count();
-        let (compose, same) = match (&minified, &expected) {
+        let compose = minified.as_ref().map_or("-".to_owned(), |minified| {
+            format_time(median_time(|| minified.clone().compose(map.clone())))
+        });
+        let same = match (&minified, &expected) {
             (Some(minified), Some(expected)) => {
-                let time = median_time(|| minified.clone().compose(map.clone()));
                 let composed = positions(&minified.clone().compose(map.clone()));
                 let same = composed.iter().zip(expected).filter(|(a, b)| a == b).count();
-                (format_time(time), format!("{:.1}%", same as f64 * 100.0 / expected.len() as f64))
+                format!("{:.1}%", same as f64 * 100.0 / expected.len() as f64)
             }
-            _ => ("-".to_owned(), "-".to_owned()),
+            _ => "-".to_owned(),
         };
         println!(
             "| {name} | {} | {ranges} | {} | {} | {} | {} | {compose} | {same} |",
@@ -144,13 +147,13 @@ fn report(dir: &Path) {
             format_time(encode),
         );
     }
-    if let (Some(minified), Some(expected)) = (&minified, &expected) {
+    if let (Some(minified), Some(hires)) = (&minified, hires_json.as_deref()) {
         println!(
             "\n`minified.map` has {} mappings; composing with `output.hires.map` takes {}.",
-            expected.len(),
+            minified.get_tokens().len(),
             format_time(median_time(|| minified
                 .clone()
-                .compose(SourceMap::from_json_string(&variants[2].1).unwrap())))
+                .compose(SourceMap::from_json_string(hires).unwrap())))
         );
     }
 
@@ -185,23 +188,26 @@ fn report(dir: &Path) {
             .count();
         // At each sampled character (where the per-character map has a mapping exactly), the
         // per-character map gives the ground truth.
-        let hires = SourceMap::from_json_string(&variants[2].1).unwrap();
-        let mut hires_cursor = hires.lookup_cursor();
-        let (mut characters, mut agree) = (0, 0);
-        for (&(line, col, ..), oxc) in lookups.iter().zip(&oxc) {
-            let Some(token) = hires_cursor.lookup_token(line, col) else { continue };
-            if token.get_dst_col() != col || token.get_source_id().is_none() {
-                continue;
+        let agreement = hires_json.as_deref().map_or(String::new(), |hires| {
+            let hires = SourceMap::from_json_string(hires).unwrap();
+            let mut hires_cursor = hires.lookup_cursor();
+            let (mut characters, mut agree) = (0, 0);
+            for (&(line, col, ..), oxc) in lookups.iter().zip(&oxc) {
+                let Some(token) = hires_cursor.lookup_token(line, col) else { continue };
+                if token.get_dst_col() != col || token.get_source_id().is_none() {
+                    continue;
+                }
+                characters += 1;
+                agree += usize::from(*oxc == Some((token.get_src_line(), token.get_src_col())));
             }
-            characters += 1;
-            agree += usize::from(*oxc == Some((token.get_src_line(), token.get_src_col())));
-        }
+            format!("{agree} of the {characters} at a character agree with `output.hires.map`; ")
+        });
         let time = median_time(|| {
             let mut cursor = map.lookup_cursor();
             lookups.iter().filter_map(|&(line, col, ..)| cursor.lookup_mapping(line, col)).count()
         });
         println!(
-            "\n{} sampled lookups in `output.range.map`: {agree} of the {characters} at a character agree with `output.hires.map`; {} differ from `@jridgewell/trace-mapping`, {later_line} of them on a later line than their range mapping. All lookups take {}.",
+            "\n{} sampled lookups in `output.range.map`: {agreement}{} differ from `@jridgewell/trace-mapping`, {later_line} of them on a later line than their range mapping. All lookups take {}.",
             lookups.len(),
             differ.len(),
             format_time(time),

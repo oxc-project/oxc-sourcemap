@@ -5,9 +5,12 @@ use crate::SourceMap;
 pub(crate) const INVALID_ID: u32 = u32::MAX;
 
 /// Marks a [range mapping](Token::is_range) in the high bit of `Token::source_id`, so the flag
-/// costs no memory. Source ids stay below `RANGE_BIT - 1`, and a range mapping always has a source,
-/// so a flagged id is never `INVALID_ID`.
+/// costs no memory. Source ids are at most [`MAX_SOURCE_ID`], and a range mapping always has a
+/// source, so a flagged id is never `INVALID_ID`.
 const RANGE_BIT: u32 = 1 << 31;
+
+/// The largest source id: the next one with `RANGE_BIT` set would be `INVALID_ID`.
+const MAX_SOURCE_ID: u32 = RANGE_BIT - 2;
 
 /// The `Token` is used to generate vlq `mappings`.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -26,6 +29,10 @@ impl Token {
         Self::new(dst_line, dst_col, 0, 0, None, None)
     }
 
+    /// Create a token that maps the generated position to the original position.
+    ///
+    /// A `source_id` above 2^31 - 2, which no source map has the sources for, is the same as
+    /// `None`.
     pub fn new(
         dst_line: u32,
         dst_col: u32,
@@ -34,13 +41,12 @@ impl Token {
         source_id: Option<u32>,
         name_id: Option<u32>,
     ) -> Self {
-        debug_assert!(source_id.is_none_or(|id| id < RANGE_BIT - 1), "source id out of range");
         Self {
             dst_line,
             dst_col,
             src_line,
             src_col,
-            source_id: source_id.unwrap_or(INVALID_ID),
+            source_id: source_id.filter(|&id| id <= MAX_SOURCE_ID).unwrap_or(INVALID_ID),
             name_id: name_id.unwrap_or(INVALID_ID),
         }
     }
@@ -91,10 +97,6 @@ impl Token {
         }
     }
 
-    /// Translate this token for a concatenated source map: shift the generated line by
-    /// `line_offset` and renumber the source/name ids by `source_offset` / `name_offset`,
-    /// preserving the missing-id sentinel. Operates on the raw ids so there is no `Option`
-    /// round-trip in the concat hot loop.
     /// This token moved to the generated position `(dst_line, dst_col)` that it covers, with the
     /// original position that it maps that position to.
     #[inline]
@@ -103,6 +105,10 @@ impl Token {
         Self { dst_line, dst_col, src_line, src_col, ..self }
     }
 
+    /// Translate this token for a concatenated source map: shift the generated line by
+    /// `line_offset` and renumber the source/name ids by `source_offset` / `name_offset`,
+    /// preserving the missing-id sentinel. Operates on the raw ids so there is no `Option`
+    /// round-trip in the concat hot loop.
     #[inline]
     pub(crate) fn translated(self, line_offset: u32, source_offset: u32, name_offset: u32) -> Self {
         let shift = |id: u32, offset: u32| if id == INVALID_ID { INVALID_ID } else { id + offset };

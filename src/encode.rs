@@ -25,9 +25,7 @@ pub fn encode(sourcemap: &SourceMap<'_>) -> JSONSourceMap {
             .get_encoded_scopes()
             .map(|scopes| scopes.map(|scope| scope.map(str::to_owned)).collect()),
         ranges: sourcemap.get_encoded_ranges().map(|ranges| ranges.map(str::to_owned).collect()),
-        range_mappings: sourcemap
-            .has_range_mappings
-            .then(|| encode_range_mappings(&sourcemap.tokens)),
+        range_mappings: encode_range_mappings(sourcemap),
     }
 }
 
@@ -181,9 +179,9 @@ pub fn encode_to_string(sourcemap: &SourceMap<'_>) -> String {
     contents.push("\"");
 
     // Range mapping data is base64 and `;`, which never needs escaping.
-    if sourcemap.has_range_mappings {
+    if let Some(range_mappings) = encode_range_mappings(sourcemap) {
         contents.push(",\"rangeMappings\":\"");
-        contents.push(&encode_range_mappings(&sourcemap.tokens));
+        contents.push(&range_mappings);
         contents.push("\"");
     }
 
@@ -224,38 +222,50 @@ fn estimate_escaped_strings_len(total_string_bytes: usize) -> usize {
     worst_case.min(typical)
 }
 
-/// Encode the `rangeMappings` field for `tokens`, in the order `mappings` lists them.
+/// Encode the `rangeMappings` field, or `None` when `mappings` lists no range mapping.
 ///
 /// Each generated line, separated by `;`, lists the indices of its range mappings among the
 /// line's mappings as unsigned VLQs: the first absolute, each later one relative to the previous.
 /// Lines after the last range mapping are left out.
-fn encode_range_mappings(tokens: &[Token]) -> String {
-    let Some(first) = tokens.iter().position(Token::is_range) else { return String::new() };
-    let mut output = String::new();
-    // The line that `output` has reached, by the `;` written so far.
-    let mut written_line = 0;
-    let mut line = tokens[first].get_dst_line();
-    let mut line_start =
-        tokens[..first].iter().rposition(|t| t.get_dst_line() != line).map_or(0, |i| i + 1);
-    let mut previous_index = None;
-    for (position, token) in tokens.iter().enumerate().skip(first) {
-        if token.get_dst_line() != line {
-            line = token.get_dst_line();
-            line_start = position;
-            previous_index = None;
-        }
-        if !token.is_range() {
-            continue;
-        }
-        for _ in written_line..line {
-            output.push(';');
-        }
-        written_line = line;
-        let index = (position - line_start) as u64;
-        encode_unsigned_vlq(&mut output, index - previous_index.unwrap_or(0));
-        previous_index = Some(index);
+///
+/// Lines and indices are those of `mappings`, so this visits the same tokens as
+/// [`serialize_mappings`] and breaks lines where it does: token chunks may leave tokens out.
+fn encode_range_mappings(sm: &SourceMap<'_>) -> Option<String> {
+    if !sm.has_range_mappings {
+        return None;
     }
-    output
+    let whole_map = [whole_map_chunk(sm)];
+    let mut output = String::new();
+    // The `;` of `mappings` that are still to be written to `output`.
+    let mut pending_lines = 0;
+    // The index on the line of the next token.
+    let mut index = 0u64;
+    let mut previous_index = 0;
+    for chunk in sm.token_chunks.as_deref().unwrap_or(&whole_map) {
+        let mut line = chunk.prev_dst_line;
+        for token in &sm.tokens[chunk.start as usize..chunk.end as usize] {
+            let num_line_breaks = token.get_dst_line() - line;
+            if num_line_breaks != 0 {
+                line = token.get_dst_line();
+                pending_lines += num_line_breaks as usize;
+                index = 0;
+                previous_index = 0;
+            }
+            if token.is_range() {
+                output.extend(std::iter::repeat_n(';', pending_lines));
+                pending_lines = 0;
+                encode_unsigned_vlq(&mut output, index - previous_index);
+                previous_index = index;
+            }
+            index += 1;
+        }
+    }
+    (!output.is_empty()).then_some(output)
+}
+
+/// The chunk of a map without token chunks: all its tokens.
+fn whole_map_chunk(sm: &SourceMap<'_>) -> TokenChunk {
+    TokenChunk::new(0, sm.tokens.len() as u32, 0, 0, 0, 0, 0, 0)
 }
 
 /// Encode an unsigned base64 VLQ, as `rangeMappings` uses.
@@ -288,11 +298,7 @@ fn serialize_sourcemap_mappings(sm: &SourceMap<'_>, output: &mut String) {
     if let Some(token_chunks) = sm.token_chunks.as_ref() {
         token_chunks.iter().for_each(|token_chunk| serialize(&sm.tokens, token_chunk, output));
     } else {
-        serialize(
-            &sm.tokens,
-            &TokenChunk::new(0, sm.tokens.len() as u32, 0, 0, 0, 0, 0, 0),
-            output,
-        );
+        serialize(&sm.tokens, &whole_map_chunk(sm), output);
     }
 }
 
