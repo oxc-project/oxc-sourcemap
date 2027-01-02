@@ -727,14 +727,7 @@ fn decode_mapping(
                 }
             }
 
-            tokens.push(Token::new(
-                dst_line,
-                dst_col,
-                src_line,
-                src_col,
-                if src == INVALID_ID { None } else { Some(src) },
-                if name == INVALID_ID { None } else { Some(name) },
-            ));
+            tokens.push(Token::from_valid_ids(dst_line, dst_col, src_line, src_col, src, name));
 
             // The segment ends at a delimiter or at the end.
             if mapping.get(cursor) != Some(&b',') {

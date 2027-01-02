@@ -25,7 +25,11 @@ pub fn encode(sourcemap: &SourceMap<'_>) -> JSONSourceMap {
             .get_encoded_scopes()
             .map(|scopes| scopes.map(|scope| scope.map(str::to_owned)).collect()),
         ranges: sourcemap.get_encoded_ranges().map(|ranges| ranges.map(str::to_owned).collect()),
-        range_mappings: encode_range_mappings(sourcemap),
+        range_mappings: if sourcemap.has_range_mappings {
+            encode_range_mappings(sourcemap)
+        } else {
+            None
+        },
     }
 }
 
@@ -179,7 +183,9 @@ pub fn encode_to_string(sourcemap: &SourceMap<'_>) -> String {
     contents.push("\"");
 
     // Range mapping data is base64 and `;`, which never needs escaping.
-    if let Some(range_mappings) = encode_range_mappings(sourcemap) {
+    if sourcemap.has_range_mappings
+        && let Some(range_mappings) = encode_range_mappings(sourcemap)
+    {
         contents.push(",\"rangeMappings\":\"");
         contents.push(&range_mappings);
         contents.push("\"");
@@ -230,10 +236,9 @@ fn estimate_escaped_strings_len(total_string_bytes: usize) -> usize {
 ///
 /// Lines and indices are those of `mappings`, so this visits the same tokens as
 /// [`serialize_mappings`] and breaks lines where it does: token chunks may leave tokens out.
+// Not inlined, to keep it out of the way of encoding maps without range mappings.
+#[inline(never)]
 fn encode_range_mappings(sm: &SourceMap<'_>) -> Option<String> {
-    if !sm.has_range_mappings {
-        return None;
-    }
     let whole_map = [whole_map_chunk(sm)];
     let mut output = String::new();
     // The `;` of `mappings` that are still to be written to `output`.

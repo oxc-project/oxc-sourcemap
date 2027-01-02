@@ -51,6 +51,21 @@ impl Token {
         }
     }
 
+    /// Like [`new`](Self::new), with `INVALID_ID` for missing ids, for decoding. It has checked
+    /// the source id against the map's sources, and checking it again measurably slows it down.
+    #[inline]
+    pub(crate) fn from_valid_ids(
+        dst_line: u32,
+        dst_col: u32,
+        src_line: u32,
+        src_col: u32,
+        source_id: u32,
+        name_id: u32,
+    ) -> Self {
+        debug_assert!(source_id <= MAX_SOURCE_ID || source_id == INVALID_ID);
+        Self { dst_line, dst_col, src_line, src_col, source_id, name_id }
+    }
+
     /// Returns this token as a [range mapping](Self::is_range), or as a regular mapping when
     /// `is_range` is `false`. A token without a source cannot be a range mapping, so it is
     /// returned unchanged.
