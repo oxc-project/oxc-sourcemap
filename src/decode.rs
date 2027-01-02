@@ -437,7 +437,7 @@ fn decode_borrowed(json: BorrowedJSONSourceMap<'_>) -> Result<SourceMap<'_>> {
         ignore_list,
         debug_id: json.debug_id.map(|s| s.0),
         scopes: json.scopes.0,
-        ranges: json.ranges.0,
+        ranges: json.ranges.0.map(Vec::into_boxed_slice),
     })
 }
 

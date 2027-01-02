@@ -417,7 +417,7 @@ impl<'a> ConcatSourceMapBuilder<'a> {
             self.has_range_mappings,
         );
         sourcemap.scopes = scopes;
-        sourcemap.ranges = ranges;
+        sourcemap.ranges = ranges.map(Vec::into_boxed_slice);
         sourcemap
     }
 

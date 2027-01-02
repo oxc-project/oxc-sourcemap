@@ -149,7 +149,7 @@ impl<'a> SourceMapBuilder<'a> {
         );
         sourcemap.scopes =
             self.scopes.map(|scopes| scopes.into_iter().map(|s| s.map(Cow::Owned)).collect());
-        sourcemap.ranges = self.ranges.map(|ranges| vec![Cow::Owned(ranges)]);
+        sourcemap.ranges = self.ranges.map(|ranges| Box::from([Cow::Owned(ranges)]));
         sourcemap
     }
 

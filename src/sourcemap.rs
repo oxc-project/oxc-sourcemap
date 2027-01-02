@@ -34,8 +34,9 @@ pub struct SourceMap<'a> {
     /// information. Kept encoded so parsing and serializing stay cheap; see
     /// [`decode_scope_info`](Self::decode_scope_info).
     pub(crate) scopes: Option<Vec<Option<Cow<'a, str>>>>,
-    /// The encoded `ranges` field: a list of independently decodable segments.
-    pub(crate) ranges: Option<Vec<Cow<'a, str>>>,
+    /// The encoded `ranges` field: a list of independently decodable segments. A boxed slice rather
+    /// than a `Vec` keeps `SourceMap` at 256 bytes, which copies measurably faster than any more.
+    pub(crate) ranges: Option<Box<[Cow<'a, str>]>>,
     /// Whether any token is a [range mapping](Token::is_range). Kept up to date wherever tokens
     /// are set, so that maps without range mappings, by far the most common, skip all range
     /// mapping work, including reading the flag of each token while encoding.
@@ -193,7 +194,7 @@ impl<'a> SourceMap<'a> {
             ignore_list: self.ignore_list,
             debug_id: self.debug_id,
             scopes: self.scopes,
-            ranges: self.ranges,
+            ranges: self.ranges.map(Vec::from),
         }
     }
 
@@ -211,7 +212,7 @@ impl<'a> SourceMap<'a> {
             ignore_list: parts.ignore_list,
             debug_id: parts.debug_id,
             scopes: parts.scopes,
-            ranges: parts.ranges,
+            ranges: parts.ranges.map(Vec::into_boxed_slice),
         }
     }
 
@@ -284,7 +285,7 @@ impl<'a> SourceMap<'a> {
         let encoded = encode_scope_info(info, Some(self.names.len()), Offsets::default())?;
         self.scopes =
             Some(encoded.scopes.into_iter().map(|scopes| scopes.map(Cow::Owned)).collect());
-        self.ranges = encoded.ranges.map(|ranges| vec![Cow::Owned(ranges)]);
+        self.ranges = encoded.ranges.map(|ranges| Box::from([Cow::Owned(ranges)]));
         Ok(())
     }
 
