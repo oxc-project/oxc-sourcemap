@@ -1,5 +1,5 @@
 use json_escape_simd::escape;
-use oxc_sourcemap::{SourceMap, Token};
+use oxc_sourcemap::{SourceMap, Token, TokenChunk};
 
 /// Strings longer than this are escaped in chunks. Mirrors `ESCAPE_CHUNK_LEN` in `src/encode.rs`.
 const ESCAPE_CHUNK_LEN: usize = 16 * 1024;
@@ -461,4 +461,138 @@ fn encode_long_source_content_capacity_stays_near_length() {
     );
     let reparsed = SourceMap::from_json_string(&json).unwrap();
     assert!(reparsed.get_source_contents().all(|c| c == Some(content.as_str())));
+}
+
+// ---------- range mappings ----------
+
+/// Encoders may leave out the `;` of lines after the last range mapping, which
+/// `@jridgewell/sourcemap-codec` and magic-string write.
+fn trim_trailing_lines(range_mappings: &str) -> &str {
+    range_mappings.trim_end_matches(';')
+}
+
+/// `mappings` and `rangeMappings` encoded by `@jridgewell/sourcemap-codec`
+/// (`tests/fixtures/range_mappings/codec.json`) decode to the expected range mappings and encode
+/// back to the same data.
+#[test]
+fn range_mappings_sourcemap_codec_interop() {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Case {
+        name: String,
+        mappings: String,
+        range_mappings: String,
+        ranges: Vec<(u32, u32)>,
+    }
+    let cases: Vec<Case> =
+        serde_json::from_str(include_str!("fixtures/range_mappings/codec.json")).unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let json = serde_json::json!({
+            "version": 3,
+            "sources": ["a.js"],
+            "names": [],
+            "mappings": case.mappings,
+            "rangeMappings": case.range_mappings,
+        })
+        .to_string();
+        let map = SourceMap::from_json_string(&json).unwrap();
+
+        // The [line, index in line] of each range mapping.
+        let mut ranges = Vec::new();
+        let mut line = (u32::MAX, 0);
+        for token in map.get_tokens() {
+            if token.get_dst_line() != line.0 {
+                line = (token.get_dst_line(), 0);
+            }
+            if token.is_range() {
+                ranges.push((line.0, line.1));
+            }
+            line.1 += 1;
+        }
+        assert_eq!(ranges, case.ranges, "{}", case.name);
+
+        let encoded = map.to_json();
+        assert_eq!(encoded.mappings, case.mappings, "{}", case.name);
+        assert_eq!(
+            encoded.range_mappings.as_deref(),
+            Some(trim_trailing_lines(&case.range_mappings)),
+            "{}",
+            case.name
+        );
+        let string: serde_json::Value = serde_json::from_str(&map.to_json_string()).unwrap();
+        assert_eq!(string["rangeMappings"], encoded.range_mappings.unwrap(), "{}", case.name);
+    }
+}
+
+/// Decoding and encoding magic-string's `hires: "experimental-range"` map keeps its data.
+#[test]
+fn range_mappings_magic_string_round_trip() {
+    let json = include_str!("fixtures/range_mappings/magic_string/output.range.map");
+    let original: serde_json::Value = serde_json::from_str(json).unwrap();
+    let encoded = SourceMap::from_json_string(json).unwrap().to_json();
+    // Like `rangeMappings`, `mappings` leaves out the `;` of trailing lines without mappings.
+    assert_eq!(encoded.mappings, trim_trailing_lines(original["mappings"].as_str().unwrap()));
+    assert_eq!(
+        encoded.range_mappings.as_deref(),
+        Some(trim_trailing_lines(original["rangeMappings"].as_str().unwrap()))
+    );
+}
+
+#[test]
+fn range_mappings_omitted_without_range_mappings() {
+    let map = SourceMap::from_json_string(
+        r#"{"version":3,"sources":["a.js"],"names":[],"mappings":"AAAA,CAAC"}"#,
+    )
+    .unwrap();
+    assert_eq!(map.to_json().range_mappings, None);
+    assert!(!map.to_json_string().contains("rangeMappings"));
+}
+
+/// `rangeMappings` lists the lines and indices of `mappings`, which leaves out the tokens that are
+/// in no token chunk.
+#[test]
+fn range_mappings_follow_token_chunks() {
+    let token = |line, col| Token::new(line, col, line, col, Some(0), None);
+    let tokens = [
+        token(0, 0),
+        token(0, 2).with_range(true), // in no chunk
+        token(0, 4),
+        token(0, 6).with_range(true),
+        token(1, 0).with_range(true), // in no chunk
+        token(3, 0),
+        token(3, 2).with_range(true),
+    ];
+    let encode = |token_chunks| {
+        let map = SourceMap::new(
+            None,
+            vec![],
+            None,
+            vec![Some("a.js".into())],
+            vec![],
+            tokens.into(),
+            token_chunks,
+        );
+        let json = map.to_json();
+        let string = map.to_json_string();
+        let value: serde_json::Value = serde_json::from_str(&string).unwrap();
+        assert_eq!(value["rangeMappings"].as_str(), json.range_mappings.as_deref());
+        // The map decodes to the tokens of the chunks.
+        let decoded = SourceMap::from_json_string(&string).unwrap();
+        (json.range_mappings, decoded.get_tokens().collect::<Vec<_>>())
+    };
+
+    assert_eq!(encode(None), (Some("BC;A;;B".to_owned()), tokens.to_vec()));
+
+    let chunks = vec![
+        TokenChunk::new(0, 1, 0, 0, 0, 0, 0, 0),
+        TokenChunk::new(2, 4, 0, 0, 0, 0, 0, 0),
+        TokenChunk::new(5, 7, 0, 6, 0, 6, 0, 0),
+    ];
+    let expected = [tokens[0], tokens[2], tokens[3], tokens[5], tokens[6]];
+    assert_eq!(encode(Some(chunks)), (Some("C;;;B".to_owned()), expected.to_vec()));
+
+    // No range mapping is in a chunk.
+    let chunks = vec![TokenChunk::new(0, 1, 0, 0, 0, 0, 0, 0)];
+    assert_eq!(encode(Some(chunks)), (None, vec![tokens[0]]));
 }

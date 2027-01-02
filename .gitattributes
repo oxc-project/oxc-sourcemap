@@ -1,0 +1,2 @@
+# Source maps describe exact bytes: keep these fixtures byte-for-byte, without line ending conversion.
+tests/fixtures/range_mappings/** -text

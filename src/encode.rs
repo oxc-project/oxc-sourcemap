@@ -7,14 +7,12 @@ use json_escape_simd::escape_into;
 use crate::{JSONSourceMap, SourceMap, Token, token::TokenChunk};
 
 pub fn encode(sourcemap: &SourceMap<'_>) -> JSONSourceMap {
+    let mut mappings = String::with_capacity(estimate_mappings_length(sourcemap));
+    serialize_sourcemap_mappings(sourcemap, &mut mappings);
     JSONSourceMap {
         version: 3,
         file: sourcemap.get_file().map(ToString::to_string),
-        mappings: {
-            let mut mappings = String::with_capacity(estimate_mappings_length(sourcemap));
-            serialize_sourcemap_mappings(sourcemap, &mut mappings);
-            mappings
-        },
+        mappings,
         source_root: sourcemap.get_source_root().map(ToString::to_string),
         sources: sourcemap.get_sources().map(|source| source.map(str::to_owned)).collect(),
         sources_content: sourcemap.source_contents.iter().any(Option::is_some).then(|| {
@@ -27,6 +25,11 @@ pub fn encode(sourcemap: &SourceMap<'_>) -> JSONSourceMap {
             .get_encoded_scopes()
             .map(|scopes| scopes.map(|scope| scope.map(str::to_owned)).collect()),
         ranges: sourcemap.get_encoded_ranges().map(|ranges| ranges.map(str::to_owned).collect()),
+        range_mappings: if sourcemap.has_range_mappings {
+            encode_range_mappings(sourcemap)
+        } else {
+            None
+        },
     }
 }
 
@@ -179,6 +182,15 @@ pub fn encode_to_string(sourcemap: &SourceMap<'_>) -> String {
     serialize_sourcemap_mappings(sourcemap, &mut contents);
     contents.push("\"");
 
+    // Range mapping data is base64 and `;`, which never needs escaping.
+    if sourcemap.has_range_mappings
+        && let Some(range_mappings) = encode_range_mappings(sourcemap)
+    {
+        contents.push(",\"rangeMappings\":\"");
+        contents.push(&range_mappings);
+        contents.push("\"");
+    }
+
     if let Some(debug_id) = sourcemap.get_debug_id() {
         contents.push(",\"debugId\":");
         contents.push_json_str(debug_id);
@@ -216,6 +228,64 @@ fn estimate_escaped_strings_len(total_string_bytes: usize) -> usize {
     worst_case.min(typical)
 }
 
+/// Encode the `rangeMappings` field, or `None` when `mappings` lists no range mapping.
+///
+/// Each generated line, separated by `;`, lists the indices of its range mappings among the
+/// line's mappings as unsigned VLQs: the first absolute, each later one relative to the previous.
+/// Lines after the last range mapping are left out.
+///
+/// Lines and indices are those of `mappings`, so this visits the same tokens as
+/// [`serialize_mappings`] and breaks lines where it does: token chunks may leave tokens out.
+// Not inlined, to keep it out of the way of encoding maps without range mappings.
+#[inline(never)]
+fn encode_range_mappings(sm: &SourceMap<'_>) -> Option<String> {
+    let whole_map = [whole_map_chunk(sm)];
+    let mut output = String::new();
+    // The `;` of `mappings` that are still to be written to `output`.
+    let mut pending_lines = 0;
+    // The index on the line of the next token.
+    let mut index = 0u64;
+    let mut previous_index = 0;
+    for chunk in sm.token_chunks.as_deref().unwrap_or(&whole_map) {
+        let mut line = chunk.prev_dst_line;
+        for token in &sm.tokens[chunk.start as usize..chunk.end as usize] {
+            let num_line_breaks = token.get_dst_line() - line;
+            if num_line_breaks != 0 {
+                line = token.get_dst_line();
+                pending_lines += num_line_breaks as usize;
+                index = 0;
+                previous_index = 0;
+            }
+            if token.is_range() {
+                output.extend(std::iter::repeat_n(';', pending_lines));
+                pending_lines = 0;
+                encode_unsigned_vlq(&mut output, index - previous_index);
+                previous_index = index;
+            }
+            index += 1;
+        }
+    }
+    (!output.is_empty()).then_some(output)
+}
+
+/// The chunk of a map without token chunks: all its tokens.
+fn whole_map_chunk(sm: &SourceMap<'_>) -> TokenChunk {
+    TokenChunk::new(0, sm.tokens.len() as u32, 0, 0, 0, 0, 0, 0)
+}
+
+/// Encode an unsigned base64 VLQ, as `rangeMappings` uses.
+fn encode_unsigned_vlq(output: &mut String, mut value: u64) {
+    loop {
+        let digit = (value & 0b1_1111) as usize;
+        value >>= 5;
+        let digit = if value == 0 { digit } else { digit | 0b10_0000 };
+        output.push(B64_CHARS.0[digit] as char);
+        if value == 0 {
+            return;
+        }
+    }
+}
+
 fn estimate_mappings_length(sourcemap: &SourceMap<'_>) -> usize {
     // Twelve bytes per token is a heuristic, not an upper bound. Generated line
     // breaks contribute once across the whole map, regardless of chunk boundaries.
@@ -223,23 +293,29 @@ fn estimate_mappings_length(sourcemap: &SourceMap<'_>) -> usize {
 }
 
 fn serialize_sourcemap_mappings(sm: &SourceMap<'_>, output: &mut String) {
-    if let Some(token_chunks) = sm.token_chunks.as_ref() {
-        token_chunks.iter().for_each(|token_chunk| {
-            serialize_mappings(&sm.tokens, token_chunk, output);
-        })
+    // Maps without range mappings take a path that never reads the range flag of a token, which
+    // would slow down encoding by several percent.
+    let serialize = if sm.has_range_mappings {
+        serialize_mappings::<true>
     } else {
-        serialize_mappings(
-            &sm.tokens,
-            &TokenChunk::new(0, sm.tokens.len() as u32, 0, 0, 0, 0, 0, 0),
-            output,
-        );
+        serialize_mappings::<false>
+    };
+    if let Some(token_chunks) = sm.token_chunks.as_ref() {
+        token_chunks.iter().for_each(|token_chunk| serialize(&sm.tokens, token_chunk, output));
+    } else {
+        serialize(&sm.tokens, &whole_map_chunk(sm), output);
     }
 }
 
 // Max length of a single VLQ encoding
 const MAX_VLQ_BYTES: usize = 7;
 
-fn serialize_mappings(tokens: &[Token], token_chunk: &TokenChunk, output: &mut String) {
+/// `RANGES` is whether any token may be a range mapping.
+fn serialize_mappings<const RANGES: bool>(
+    tokens: &[Token],
+    token_chunk: &TokenChunk,
+    output: &mut String,
+) {
     let TokenChunk {
         start,
         end,
@@ -296,7 +372,9 @@ fn serialize_mappings(tokens: &[Token], token_chunk: &TokenChunk, output: &mut S
             }
         }
 
-        if let Some(source_id) = token.get_source_id() {
+        let source_id =
+            if RANGES { token.get_source_id() } else { token.get_source_id_of_regular() };
+        if let Some(source_id) = source_id {
             // The dominant segment shape in real bundler output is 4 or 5
             // single-digit VLQ fields (small deltas). Transform all field
             // deltas up front so that shape can be detected with one test and

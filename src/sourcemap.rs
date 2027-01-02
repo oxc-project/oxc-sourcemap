@@ -34,8 +34,13 @@ pub struct SourceMap<'a> {
     /// information. Kept encoded so parsing and serializing stay cheap; see
     /// [`decode_scope_info`](Self::decode_scope_info).
     pub(crate) scopes: Option<Vec<Option<Cow<'a, str>>>>,
-    /// The encoded `ranges` field: a list of independently decodable segments.
-    pub(crate) ranges: Option<Vec<Cow<'a, str>>>,
+    /// The encoded `ranges` field: a list of independently decodable segments. A boxed slice rather
+    /// than a `Vec` keeps `SourceMap` at 256 bytes, which copies measurably faster than any more.
+    pub(crate) ranges: Option<Box<[Cow<'a, str>]>>,
+    /// Whether any token is a [range mapping](Token::is_range). Kept up to date wherever tokens
+    /// are set, so that maps without range mappings, by far the most common, skip all range
+    /// mapping work, including reading the flag of each token while encoding.
+    pub(crate) has_range_mappings: bool,
 }
 
 impl<'a> SourceMap<'a> {
@@ -48,6 +53,32 @@ impl<'a> SourceMap<'a> {
         tokens: Box<[Token]>,
         token_chunks: Option<Vec<TokenChunk>>,
     ) -> Self {
+        let has_range_mappings = tokens.iter().any(Token::is_range);
+        Self::with_range_flag(
+            file,
+            names,
+            source_root,
+            sources,
+            source_contents,
+            tokens,
+            token_chunks,
+            has_range_mappings,
+        )
+    }
+
+    /// Like [`new`](Self::new), for callers that know whether any token is a range mapping.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn with_range_flag(
+        file: Option<Cow<'a, str>>,
+        names: Vec<Cow<'a, str>>,
+        source_root: Option<Cow<'a, str>>,
+        sources: Vec<Option<Cow<'a, str>>>,
+        source_contents: Vec<Option<Cow<'a, str>>>,
+        tokens: Box<[Token]>,
+        token_chunks: Option<Vec<TokenChunk>>,
+        has_range_mappings: bool,
+    ) -> Self {
+        debug_assert_eq!(has_range_mappings, tokens.iter().any(Token::is_range));
         Self {
             file,
             names,
@@ -60,6 +91,7 @@ impl<'a> SourceMap<'a> {
             debug_id: None,
             scopes: None,
             ranges: None,
+            has_range_mappings,
         }
     }
 
@@ -140,6 +172,7 @@ impl<'a> SourceMap<'a> {
             ranges: self
                 .ranges
                 .map(|ranges| ranges.into_iter().map(|c| Cow::Owned(c.into_owned())).collect()),
+            has_range_mappings: self.has_range_mappings,
         }
     }
 
@@ -161,13 +194,14 @@ impl<'a> SourceMap<'a> {
             ignore_list: self.ignore_list,
             debug_id: self.debug_id,
             scopes: self.scopes,
-            ranges: self.ranges,
+            ranges: self.ranges.map(Vec::from),
         }
     }
 
     /// Reassemble a `SourceMap` from its parts. See [`SourceMap::into_parts`].
     pub fn from_parts(parts: SourceMapParts<'a>) -> Self {
         Self {
+            has_range_mappings: parts.tokens.iter().any(Token::is_range),
             file: parts.file,
             names: parts.names,
             source_root: parts.source_root,
@@ -178,7 +212,7 @@ impl<'a> SourceMap<'a> {
             ignore_list: parts.ignore_list,
             debug_id: parts.debug_id,
             scopes: parts.scopes,
-            ranges: parts.ranges,
+            ranges: parts.ranges.map(Vec::into_boxed_slice),
         }
     }
 
@@ -251,7 +285,7 @@ impl<'a> SourceMap<'a> {
         let encoded = encode_scope_info(info, Some(self.names.len()), Offsets::default())?;
         self.scopes =
             Some(encoded.scopes.into_iter().map(|scopes| scopes.map(Cow::Owned)).collect());
-        self.ranges = encoded.ranges.map(|ranges| vec![Cow::Owned(ranges)]);
+        self.ranges = encoded.ranges.map(|ranges| Box::from([Cow::Owned(ranges)]));
         Ok(())
     }
 

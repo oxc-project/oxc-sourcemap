@@ -10,7 +10,8 @@
   "toml": {
   },
   "excludes": [
-    "tests/**/*.js"
+    "tests/**/*.js",
+    "tests/fixtures/range_mappings/magic_string"
   ],
   "plugins": [
     "https://plugins.dprint.dev/typescript-0.96.1.wasm",

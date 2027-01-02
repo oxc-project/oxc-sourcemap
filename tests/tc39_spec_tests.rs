@@ -1,12 +1,11 @@
 //! Runs the tc39 source map test suites (<https://github.com/tc39/source-map-tests>), which
 //! `just init` and CI clone into `tests/source-map-tests`:
 //!
-//! * The interpreting suite (`source-map-spec-tests.json`) parses each source map, checks that it
-//!   is rejected exactly when it is invalid, and runs the test's lookups on valid ones.
+//! * The interpreting suites (`source-map-spec-tests.json` and the Range Mappings proposal's
+//!   `range-mappings-proposal-tests.json`) parse each source map, check that it is rejected exactly
+//!   when it is invalid, and run the test's lookups on valid ones.
 //! * The decoding suites (`decoding/<proposal>/*.map`) decode each source map, including its scope
 //!   information, into a Decoded Source Map Record and compare it with the `.golden` file.
-//!
-//! The range mappings proposal is not implemented, so its suite is not run.
 
 use std::{
     fs,
@@ -107,7 +106,7 @@ struct ExpectedMapping {
 
 /// What a lookup at a generated position finds, in the shape of the test's expectations.
 fn mapping_at(map: &SourceMap<'_>, line: u32, column: u32) -> ExpectedMapping {
-    let token = map.lookup_cursor().lookup_token(line, column);
+    let token = map.lookup_cursor().lookup_mapping(line, column);
     let source_index = token.and_then(|token| token.get_source_id());
     ExpectedMapping {
         original_source: source_index.and_then(|index| source_url(map, index)),
@@ -184,15 +183,31 @@ fn check_action(map: &SourceMap<'_>, action: &TestAction, resources: &Path) -> O
 
 #[test]
 fn interpreting_suite() {
+    run_interpreting_suite("source-map-spec-tests.json");
+}
+
+#[test]
+fn range_mappings_proposal_suite() {
+    run_interpreting_suite("range-mappings-proposal-tests.json");
+}
+
+/// Runs an interpreting suite: each map must be rejected exactly when it is invalid, and the
+/// lookups of valid maps must find the expected original positions.
+fn run_interpreting_suite(file: &str) {
     let Some(dir) = suite_dir() else { return };
 
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct Suite {
+        #[serde(default)]
+        resource_base_path: Option<String>,
         tests: Vec<InterpretingTest>,
     }
-    let suite: Suite =
-        serde_json::from_str(&read(&dir.join("source-map-spec-tests.json"))).unwrap();
-    let resources = dir.join("resources");
+    let suite: Suite = serde_json::from_str(&read(&dir.join(file))).unwrap();
+    let mut resources = dir.join("resources");
+    if let Some(base) = &suite.resource_base_path {
+        resources.push(base);
+    }
 
     let mut failures = Vec::new();
     for test in &suite.tests {
@@ -217,7 +232,7 @@ fn interpreting_suite() {
             (Err(_), false) => {}
         }
     }
-    assert_passed("source-map-spec-tests.json", suite.tests.len(), &failures);
+    assert_passed(file, suite.tests.len(), &failures);
 }
 
 // ---------- decoding suites ----------

@@ -80,3 +80,15 @@ fn into_owned_sourcemap_without_chunks() {
     assert_eq!(owned.get_tokens().count(), 0);
     assert!(owned.into_parts().token_chunks.is_none());
 }
+
+#[test]
+fn add_range_token() {
+    let mut builder = SourceMapBuilder::default();
+    let source = builder.add_source_and_content("a.js", "");
+    builder.add_token(0, 0, 0, 0, Some(source), None);
+    builder.add_range_token(0, 4, 0, 4, source, None);
+    builder.add_range_token(2, 0, 1, 0, source, None);
+    let map = builder.into_sourcemap();
+    assert_eq!(map.get_tokens().map(|t| t.is_range()).collect::<Vec<_>>(), [false, true, true]);
+    assert_eq!(map.to_json().range_mappings.as_deref(), Some("B;;A"));
+}

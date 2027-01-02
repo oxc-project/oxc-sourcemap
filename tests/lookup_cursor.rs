@@ -302,3 +302,86 @@ fn randomized_compose_matches_stateless_lookups() {
         assert_eq!(composed.get_tokens().collect::<Vec<_>>(), expected);
     }
 }
+
+// ---------- range mappings ----------
+
+/// A generated `(line, column)` and the original `(line, column)` a lookup there finds.
+type Lookup = ((u32, u32), Option<(u32, u32)>);
+
+/// The original `(line, column)` that a lookup at each character of `code` finds.
+///
+/// Line breaks are left out: a per-character map has no mapping for them, while a range mapping
+/// covers them (and the empty lines after them) too.
+fn original_positions(map: &SourceMap<'_>, code: &str) -> Vec<Lookup> {
+    let mut cursor = map.lookup_cursor();
+    let mut positions = Vec::new();
+    for (line, text) in code.split('\n').enumerate() {
+        for col in 0..text.encode_utf16().count() as u32 {
+            let token =
+                cursor.lookup_mapping(line as u32, col).filter(|t| t.get_source_id().is_some());
+            positions
+                .push(((line as u32, col), token.map(|t| (t.get_src_line(), t.get_src_col()))));
+        }
+    }
+    positions
+}
+
+#[test]
+fn lookup_mapping_without_range_mappings_matches_lookup_token() {
+    let map = map_from_lines(&[vec![2, 5, 5, 9], vec![], vec![0, 3]]);
+    let mut cursor = map.lookup_cursor();
+    for line in 0..4 {
+        for col in 0..12 {
+            let expected = map.lookup_token(&map.generate_lookup_table(), line, col);
+            let actual = cursor.lookup_mapping(line, col);
+            assert_eq!(
+                actual.map(|t| (t.get_src_line(), t.get_src_col(), t.get_source_id())),
+                expected.map(|t| (t.get_src_line(), t.get_src_col(), t.get_source_id())),
+                "at {line}:{col}"
+            );
+        }
+    }
+}
+
+/// A range on a later line keeps the generated column, also when the range starts at a non-zero
+/// original column (<https://github.com/tc39/source-map-tests/pull/46>).
+#[test]
+fn lookup_mapping_range_continues_through_newlines() {
+    let map = SourceMap::from_json_string(
+        r#"{"version":3,"names":[],"sources":["a.js"],"sourcesContent":["abc1234\n5678"],"mappings":"CAAG","rangeMappings":"A"}"#,
+    )
+    .unwrap();
+    let mut cursor = map.lookup_cursor();
+    let position = |token: Option<Token>| token.map(|t| (t.get_src_line(), t.get_src_col()));
+    assert_eq!(position(cursor.lookup_mapping(0, 0)), None);
+    assert_eq!(position(cursor.lookup_mapping(0, 1)), Some((0, 3)));
+    assert_eq!(position(cursor.lookup_mapping(0, 4)), Some((0, 6)));
+    assert_eq!(position(cursor.lookup_mapping(1, 0)), Some((1, 0)));
+    assert_eq!(position(cursor.lookup_mapping(1, 2)), Some((1, 2)));
+}
+
+/// magic-string's `hires: "experimental-range"` map finds the same original position at every
+/// generated character as its `hires: true` map, which has a mapping per character, while the
+/// `hires: false` map does not.
+#[test]
+fn lookup_mapping_magic_string_range_map_matches_per_character_map() {
+    let code = include_str!("fixtures/range_mappings/magic_string/output.mjs");
+    let map = |json| SourceMap::from_json_string(json).unwrap();
+    let range = map(include_str!("fixtures/range_mappings/magic_string/output.range.map"));
+    let hires = map(include_str!("fixtures/range_mappings/magic_string/output.hires.map"));
+    let lowres = map(include_str!("fixtures/range_mappings/magic_string/output.lowres.map"));
+
+    assert!(range.get_tokens().any(|t| t.is_range()));
+    assert!(range.get_tokens().len() * 3 < hires.get_tokens().len());
+    let expected = original_positions(&hires, code);
+    let mismatches = |map: &SourceMap<'_>| {
+        original_positions(map, code)
+            .into_iter()
+            .zip(&expected)
+            .filter(|(actual, expected)| actual != *expected)
+            .map(|(actual, expected)| (actual.0, actual.1, expected.1))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(mismatches(&range), []);
+    assert_ne!(mismatches(&lowres), []);
+}

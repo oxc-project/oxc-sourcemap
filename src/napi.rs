@@ -19,6 +19,7 @@ use napi_derive::napi;
 //  ignoreList?: number[];
 //  scopes?: (string | null)[];
 //  ranges?: string[];
+//  rangeMappings?: string;
 // }
 // ```
 #[napi(object, object_from_js = false)]
@@ -38,12 +39,16 @@ pub struct SourceMap {
     pub scopes: Option<Vec<Option<String>>>,
     /// Encoded generated ranges, one entry per segment (ECMA-426 Scopes proposal).
     pub ranges: Option<Vec<String>>,
+    /// Encoded range mappings (ECMA-426 Range Mappings proposal).
+    #[napi(js_name = "rangeMappings")]
+    pub range_mappings: Option<String>,
 }
 
 // `SourceMap` and `crate::JSONSourceMap` read JS objects by hand so that `scopes` and `ranges` of
 // an unexpected shape are ignored, as `crate::SourceMap::from_json_string` does, instead of
 // failing the whole source map. For example, webpack emits `scopes` as a single string, following
-// an earlier draft. The other fields are read as the derived implementation would.
+// an earlier draft. `rangeMappings` may also be `null`, as in JSON. The other fields are read as the
+// derived implementation would.
 
 impl FromNapiValue for SourceMap {
     unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> napi::Result<Self> {
@@ -61,6 +66,7 @@ impl FromNapiValue for SourceMap {
             ignore_list: object.optional("ignoreList")?,
             scopes: object.scopes()?,
             ranges: object.ranges()?,
+            range_mappings: object.range_mappings()?,
         })
     }
 }
@@ -86,6 +92,7 @@ impl FromNapiValue for crate::JSONSourceMap {
             ignore_list: object.optional("ignoreList")?,
             scopes: object.scopes()?,
             ranges: object.ranges()?,
+            range_mappings: object.range_mappings()?,
         })
     }
 }
@@ -118,6 +125,11 @@ impl Fields<'_> {
 
     fn ranges(&self) -> napi::Result<Option<Vec<String>>> {
         Ok(self.optional("ranges")?.map(lenient_ranges).transpose()?.flatten())
+    }
+
+    /// `null` is the same as `undefined`, as `crate::SourceMap::from_json_string` reads it.
+    fn range_mappings(&self) -> napi::Result<Option<String>> {
+        Ok(self.optional::<Option<String>>("rangeMappings")?.flatten())
     }
 }
 
@@ -169,6 +181,7 @@ impl From<crate::SourceMap<'_>> for SourceMap {
             ignore_list: json.ignore_list,
             scopes: json.scopes,
             ranges: json.ranges,
+            range_mappings: json.range_mappings,
         }
     }
 }

@@ -19,6 +19,11 @@ impl SourceMap<'_> {
     /// positions and source metadata come from `input`. An input name takes
     /// precedence over a name from `self` at the same mapping.
     ///
+    /// Range mappings of `input` are honored: a token of `self` that lands inside one maps to the
+    /// matching position in the range, rather than to the range's start. The result has no range
+    /// mappings, since a range of `self` stays one only where `input` maps the whole range
+    /// verbatim.
+    ///
     /// The original scopes (`scopes`) of `input` are kept, since they describe
     /// the original sources. Generated ranges (`ranges`) are dropped: those of
     /// `input` describe the intermediate code, and those of `self` refer to the
@@ -56,8 +61,13 @@ impl SourceMap<'_> {
                 .tokens
                 .iter()
                 .map(|token| {
+                    // A range mapping of `input` maps the exact intermediate position. Otherwise,
+                    // fall back to the nearest token, clamped to the line's first one.
                     let original = token.get_source_id().and_then(|_| {
-                        lookup.lookup_token_approx(token.get_src_line(), token.get_src_col())
+                        let (line, col) = (token.get_src_line(), token.get_src_col());
+                        lookup
+                            .lookup_mapping(line, col)
+                            .or_else(|| lookup.lookup_token_approx(line, col))
                     });
                     let Some(original) = original.filter(|t| t.get_source_id().is_some()) else {
                         return Token::unmapped(token.get_dst_line(), token.get_dst_col());
