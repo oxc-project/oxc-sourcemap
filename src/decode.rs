@@ -555,6 +555,8 @@ fn validate_ignore_list(ignore_list: Option<&[u32]>, sources_len: usize) -> Resu
 /// line's mappings as unsigned VLQs: the first absolute, each later one relative to the previous
 /// and greater than zero. Every error the spec lets a decoder report is an error here. Returns
 /// whether any mapping is a range mapping.
+// Not inlined, to keep it out of the way of decoding maps without range mappings.
+#[inline(never)]
 fn apply_range_mappings(tokens: &mut [Token], range_mappings: &str) -> Result<bool> {
     let invalid = |reason| Err(Error::InvalidRangeMappings(reason));
     let bytes = range_mappings.as_bytes();
